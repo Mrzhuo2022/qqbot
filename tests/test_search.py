@@ -1,6 +1,11 @@
 """联网搜索插件的触发判定、搜索源适配与格式化测试（HTTP 用 FakeClient 打桩）。"""
 
 import asyncio
+from types import SimpleNamespace
+
+import pytest
+from nonebot import get_driver
+from nonebot.exception import FinishedException
 
 import src.plugins.search as sp
 from src.plugins.search import (
@@ -15,6 +20,7 @@ from src.plugins.search import (
     _tavily,
     search_web,
 )
+from src.shared.cache import TTLCache
 from src.shared.config import plugin_config
 
 
@@ -238,12 +244,14 @@ class PlainEv:
 
 
 def test_wants_search(monkeypatch):
+    monkeypatch.setattr(get_driver().config, "command_start", {"/", "!"})
     _patch_keys(monkeypatch, [])
     assert not asyncio.run(sp._wants_search(PlainEv("联网搜一下 Rust")))  # 没配 key 不触发
 
     _patch_keys(monkeypatch, ["tavily"])
     assert asyncio.run(sp._wants_search(PlainEv("联网搜一下 Rust")))
     assert not asyncio.run(sp._wants_search(PlainEv("/search Rust")))  # 斜杠让位命令
+    assert not asyncio.run(sp._wants_search(PlainEv("!remind 1h 联网搜一下 Rust")))
     assert not asyncio.run(sp._wants_search(PlainEv("今天天气不错")))
     assert not asyncio.run(sp._wants_search(PlainEv("")))
 
@@ -313,6 +321,41 @@ def test_search_query_strips_wake_prefix(monkeypatch):
     assert sp._search_query(ev) == "Rust 版本"
     monkeypatch.setattr(plugin_config, "chat_wake_words", [])
     assert sp._search_query(PlainEv("帮我搜一下 Rust 版本")) == "Rust 版本"
+
+
+def test_named_search_uses_its_own_cache(monkeypatch):
+    monkeypatch.setattr(sp, "_result_cache", TTLCache())
+    monkeypatch.setattr(sp.llm, "llm_ready", lambda: True)
+    calls, replies = [], []
+    event = SimpleNamespace(user_id=1, message_id=1)
+    matcher = SimpleNamespace(finish=_finish)
+
+    async def search_one(client, provider, query):
+        calls.append(provider)
+        return [{"title": "结果", "url": "https://example.org/", "content": "正文"}]
+
+    async def llm_chat(*args):
+        return "回答"
+
+    async def send_reply(matcher, event, text, *args, **kwargs):
+        replies.append(text)
+
+    async def send_notice(*args):
+        pass
+
+    monkeypatch.setattr(sp, "_search_one", search_one)
+    monkeypatch.setattr(sp.llm, "llm_chat", llm_chat)
+    monkeypatch.setattr(sp, "send_reply", send_reply)
+    monkeypatch.setattr(sp, "send_notice", send_notice)
+    for provider in ("tavily", "tavily", "bocha"):
+        with pytest.raises(FinishedException):
+            asyncio.run(sp._do_search(matcher, event, "Rust", provider))
+    assert calls == ["tavily", "bocha"]
+    assert len(replies) == 3
+
+
+async def _finish():
+    raise FinishedException
 
 
 def test_wants_search_via_wake_prefix(monkeypatch):

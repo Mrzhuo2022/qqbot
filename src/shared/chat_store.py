@@ -1,4 +1,4 @@
-"""会话存储：多轮对话历史 + 群聊上下文缓冲，SQLite 落盘（data/chat.db）。
+"""会话存储：多轮对话历史 + 群聊上下文缓冲，SQLite 落盘（data/chat.sqlite3）。
 
 与 memory.py 的长期记忆分开：这边是"聊天记录"（/reset、/bot clear all 可清、
 按天自动过期），那边是"用户画像"（/bot forget 清）。
@@ -7,9 +7,8 @@
   key 形如 g:{群号}:{用户} / p:{用户}:{用户}，群与会话天然按 key 隔离。
 - group_context：group_id -> lines(JSON)，每群独立一行。
 
-相比旧版 chat_history.json 全量重写，这里每条消息只 UPSERT 自己那一行，
-且 updated_at 支撑按天清理。所有函数是同步的（SQLite 本地极快），
-异步环境里可直接调用；连接带 threading.Lock，跨线程安全。
+每次写入只更新对应的会话或群，updated_at 用于过期清理。
+同步存储操作通过一把重入锁保护连接和群聊缓存。
 """
 
 import json
@@ -19,21 +18,31 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import TypedDict
 
 from src.shared.config import plugin_config
 from src.shared.storage import DATA_DIR
 
 logger = logging.getLogger("chat_store")
 
-DB_PATH = DATA_DIR / "chat.db"
-_LEGACY_JSON = "chat_history.json"
+DB_PATH = DATA_DIR / "chat.sqlite3"
 
 # 周期性过期清理的最小间隔（秒），插在写入路径里按需触发
 _PRUNE_INTERVAL = 6 * 3600
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 _last_prune = time.monotonic()
+
+
+class GroupLine(TypedDict):
+    text: str
+    user_id: int | None
+    message_id: int | None
+    timestamp: int
+
+
+_group_cache: dict[int, tuple[str, list[GroupLine]]] = {}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -52,26 +61,18 @@ CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at);
 
 
 def init(path: Path | None = None) -> None:
-    """初始化/重置连接；测试用它指向临时库，顺带迁移同目录的旧 JSON。"""
+    """打开 SQLite 连接并创建所需表，测试可传临时路径。"""
     global _conn, DB_PATH
-    if path is not None:
-        DB_PATH = Path(path)
-    if _conn is not None:
-        _conn.close()
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    _conn.execute("PRAGMA journal_mode=WAL")
-    _conn.executescript(SCHEMA)
-    _migrate_add_summary()
-    _conn.commit()
-    _migrate_legacy()
-
-
-def _migrate_add_summary() -> None:
-    """老库的 sessions 表没有 summary 列，补上（CREATE TABLE 不改旧表）。"""
-    cols = {r[1] for r in _conn.execute("PRAGMA table_info(sessions)").fetchall()}
-    if "summary" not in cols:
-        _conn.execute("ALTER TABLE sessions ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+    with _lock:
+        if path is not None:
+            DB_PATH = Path(path)
+        if _conn is not None:
+            _conn.close()
+        _group_cache.clear()
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _conn.execute("PRAGMA journal_mode=WAL")
+        _conn.executescript(SCHEMA)
 
 
 def _db() -> sqlite3.Connection:
@@ -85,33 +86,6 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _migrate_legacy() -> None:
-    """把旧版 chat_history.json（与库同目录）搬进 sessions 表，改名 .bak。"""
-    legacy = DB_PATH.parent / _LEGACY_JSON
-    if not legacy.exists():
-        return
-    try:
-        data = json.loads(legacy.read_text("utf-8"))
-    except Exception:
-        logger.exception("旧聊天记录文件损坏，跳过迁移：%s", legacy)
-        return
-    now = _now()
-    try:
-        with _lock:
-            for key, messages in data.items():
-                if isinstance(key, str) and isinstance(messages, list):
-                    _db().execute(
-                        "INSERT OR REPLACE INTO sessions(key, updated_at, messages) "
-                        "VALUES(?,?,?)",
-                        (key, now, json.dumps(messages, ensure_ascii=False)),
-                    )
-            _db().commit()
-        legacy.replace(legacy.parent / (legacy.name + ".bak"))
-        logger.info("已迁移旧聊天记录 %d 个会话 -> %s", len(data), DB_PATH.name)
-    except Exception:
-        logger.exception("迁移旧聊天记录失败：%s", legacy)
-
-
 # ── 多轮会话（每人每群独立）─────────────────────────────
 
 def load_session_full(key: str) -> tuple[list[dict], str]:
@@ -119,7 +93,8 @@ def load_session_full(key: str) -> tuple[list[dict], str]:
     row = None
     with _lock:
         row = _db().execute(
-            "SELECT messages, summary FROM sessions WHERE key=?", (key,)
+            "SELECT messages, summary FROM sessions WHERE key=? AND updated_at>=?",
+            (key, _history_cutoff(datetime.now())),
         ).fetchone()
     if not row:
         return [], ""
@@ -183,51 +158,142 @@ def forget_user_sessions(user_id: int) -> int:
 
 def session_count() -> int:
     with _lock:
-        row = _db().execute("SELECT COUNT(*) FROM sessions").fetchone()
+        row = _db().execute(
+            "SELECT COUNT(*) FROM sessions WHERE updated_at>=?", (_history_cutoff(datetime.now()),)
+        ).fetchone()
     return int(row[0]) if row else 0
 
 
 # ── 群聊上下文缓冲（每群一份）───────────────────────────
 
-def load_group_lines(group_id: int) -> list[str]:
-    row = None
-    with _lock:
-        row = _db().execute(
-            "SELECT lines FROM group_context WHERE group_id=?", (group_id,)
-        ).fetchone()
-    if not row:
-        return []
+def _expiry_cutoff(keep_days: int, now: datetime) -> str:
+    return (now - timedelta(days=keep_days)).isoformat(timespec="seconds")
+
+
+def _history_cutoff(now: datetime) -> str:
+    keep_days = plugin_config.llm_history_ttl_days
+    return _expiry_cutoff(keep_days, now) if keep_days > 0 else ""
+
+
+def _decode_group_lines(raw: str) -> list[GroupLine]:
     try:
-        data = json.loads(row[0])
+        data = json.loads(raw)
     except ValueError:
         return []
-    return [line for line in data if isinstance(line, str)] if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    return [
+        line for line in data
+        if isinstance(line, dict) and isinstance(line.get("text"), str)
+        and isinstance(line.get("timestamp"), int)
+    ]
 
 
-def save_group_lines(group_id: int, lines: list[str]) -> None:
+def _read_group_lines(group_id: int, now: datetime) -> list[GroupLine]:
+    """在存储锁内读取缓存或数据库，按群最后写入时间判定过期。"""
+    cutoff = _history_cutoff(now)
+    cached = _group_cache.get(group_id)
+    if cached is not None:
+        updated_at, lines = cached
+        if updated_at >= cutoff:
+            return lines
+        del _group_cache[group_id]
+        return []
+
+    row = _db().execute(
+        "SELECT updated_at, lines FROM group_context WHERE group_id=?", (group_id,)
+    ).fetchone()
+    if not row or row[0] < cutoff:
+        return []
+    lines = _decode_group_lines(row[1])
+    _group_cache[group_id] = (row[0], lines)
+    return lines
+
+
+def load_group_lines(
+    group_id: int, *, since_ts: int | None = None, exclude_message_id: int | None = None,
+) -> list[str]:
     with _lock:
+        lines = _read_group_lines(group_id, datetime.now())
+        return [
+            line["text"]
+            for line in lines
+            if (since_ts is None or line["timestamp"] >= since_ts)
+            and (exclude_message_id is None or line.get("message_id") != exclude_message_id)
+        ]
+
+
+def _write_group_lines(group_id: int, updated_at: str, lines: list[GroupLine]) -> None:
+    _db().execute(
+        "INSERT INTO group_context(group_id, updated_at, lines) VALUES(?,?,?) "
+        "ON CONFLICT(group_id) DO UPDATE SET "
+        "updated_at=excluded.updated_at, lines=excluded.lines",
+        (group_id, updated_at, json.dumps(lines, ensure_ascii=False)),
+    )
+
+
+def append_group_line(group_id: int, line: GroupLine, max_lines: int) -> bool:
+    """读、判断过期、追加与写入共用一把锁，清理无法插在读写之间。"""
+    with _lock:
+        now = datetime.now()
+        previous = _read_group_lines(group_id, now)
+        mid = line["message_id"]
+        if mid is not None and any(item.get("message_id") == mid for item in previous):
+            return False
+        lines = [*previous[-max_lines + 1:], line] if max_lines > 1 else [line]
+        updated_at = now.isoformat(timespec="seconds")
+        _write_group_lines(group_id, updated_at, lines)
+        _db().commit()
+        _group_cache[group_id] = (updated_at, lines)
+    _maybe_prune()
+    return True
+
+
+def forget_group_author(user_id: int) -> int:
+    """删除可归属的本地群缓存记录，保留其他人的消息和原过期时间。"""
+    removed = 0
+    with _lock, _db():
+        for gid, updated_at, raw in _db().execute(
+            "SELECT group_id, updated_at, lines FROM group_context"
+        ).fetchall():
+            lines = _decode_group_lines(raw)
+            kept = [line for line in lines if line.get("user_id") != user_id]
+            if len(kept) < len(lines):
+                _write_group_lines(gid, updated_at, kept)
+                _group_cache.pop(gid, None)
+                removed += len(lines) - len(kept)
+    return removed
+
+
+def update_session_compaction(
+    key: str, old_summary: str, consumed: list[dict], summary: str,
+) -> bool:
+    """仅在摘要与待压缩前缀仍匹配时写回，保留并发追加的消息与原活跃时间。"""
+    with _lock:
+        history, current_summary = load_session_full(key)
+        if current_summary != old_summary or history[:len(consumed)] != consumed:
+            return False
         _db().execute(
-            "INSERT INTO group_context(group_id, updated_at, lines) VALUES(?,?,?) "
-            "ON CONFLICT(group_id) DO UPDATE SET "
-            "updated_at=excluded.updated_at, lines=excluded.lines",
-            (group_id, _now(), json.dumps(lines, ensure_ascii=False)),
+            "UPDATE sessions SET messages=?, summary=? WHERE key=?",
+            (json.dumps(history[len(consumed):], ensure_ascii=False), summary, key),
         )
         _db().commit()
-    _maybe_prune()
+        return True
 
 
 def delete_group_lines(group_id: int) -> None:
     with _lock:
         _db().execute("DELETE FROM group_context WHERE group_id=?", (group_id,))
         _db().commit()
+        _group_cache.pop(group_id, None)
 
 
 # ── 过期清理 ────────────────────────────────────────────
 
 def prune(keep_days: int) -> int:
     """删除超过 keep_days 天没更新的会话与群上下文，返回清理的行数。"""
-    cutoff = (datetime.now() - timedelta(days=keep_days)).isoformat(timespec="seconds")
     with _lock:
+        cutoff = _expiry_cutoff(keep_days, datetime.now())
         n1 = _db().execute(
             "DELETE FROM sessions WHERE updated_at < ?", (cutoff,)
         ).rowcount
@@ -235,6 +301,8 @@ def prune(keep_days: int) -> int:
             "DELETE FROM group_context WHERE updated_at < ?", (cutoff,)
         ).rowcount
         _db().commit()
+        if n2:
+            _group_cache.clear()
     return n1 + n2
 
 

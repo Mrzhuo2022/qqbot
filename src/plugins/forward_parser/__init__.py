@@ -5,14 +5,13 @@ OneBot 11 里合并转发是 forward 段，通过 get_forward_msg 拉取节点�
 嵌套转发只标注不展开，图片等非文本段用占位符。
 """
 
-import asyncio
 import logging
 
 from nonebot import on_message
 from nonebot.adapters import Bot
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 
-from src.shared import llm, memory
+from src.shared import llm
 from src.shared.config import plugin_config
 from src.shared.rate_limit import RateLimiter
 from src.shared.storage import group_plugin_enabled
@@ -23,7 +22,6 @@ from src.shared.utils import (
     sanitize_bot_output,
     send_notice,
     send_reply,
-    spawn,
     wrap_untrusted,
 )
 
@@ -135,14 +133,6 @@ def extract_transcript(nodes: list) -> str:
 
 @forward_matcher.handle()
 async def handle_forward(event: MessageEvent, bot: Bot):
-    # block=True 拦截了收集器：被动记忆自行补写（转发正文不进上下文缓冲）
-    if isinstance(event, GroupMessageEvent) and plugin_config.memory_enabled:
-        who = event.sender.card or event.sender.nickname or str(event.user_id)
-        spawn(
-            asyncio.to_thread(
-                memory.record_seen, event.user_id, str(who)[:20], event.group_id
-            )
-        )
     if not _limiter.check(
         event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
     ):

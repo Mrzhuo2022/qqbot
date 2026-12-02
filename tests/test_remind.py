@@ -2,6 +2,12 @@
 
 import asyncio
 import datetime as dt
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from nonebot.adapters.onebot.v11 import Message
+from nonebot.exception import FinishedException
 
 from src.plugins import remind as rm
 
@@ -38,6 +44,8 @@ def test_parse_duration_rejects():
     assert rm.parse_duration("0") is None  # 零分钟
     assert rm.parse_duration("8d") is None  # 超 7 天
     assert rm.parse_duration("-5") is None
+    assert rm.parse_duration("²") is None
+    assert rm.parse_duration("1" * 5000) is None
 
 
 # ── 存储 + 到点发送 ────────────────────────────────────────
@@ -105,11 +113,12 @@ def test_fire_failure_persists_retry(monkeypatch):
 
     monkeypatch.setattr(rm, "get_bot", boom)
     monkeypatch.setattr(
-        rm.scheduler, "add_job", lambda *a, **k: rescheduled.append(k.get("args"))
+        rm.scheduler, "add_job", lambda *a, **k: rescheduled.append(k)
     )
     asyncio.run(rm._fire(7))
     assert data["reminders"][0]["retries"] == 1
-    assert rescheduled == [[7]]
+    assert [job["args"] for job in rescheduled] == [[7]]
+    assert rescheduled[0]["run_date"].utcoffset() is not None
 
 
 def test_fire_gives_up_after_max_retries(monkeypatch):
@@ -130,7 +139,7 @@ def test_fire_gives_up_after_max_retries(monkeypatch):
 # ── 列表格式化 ────────────────────────────────────────────
 
 def test_format_list_only_mine_and_sorted():
-    now = dt.datetime.now()
+    now = dt.datetime.now(dt.timezone.utc)
     reminders = [
         {"id": 3, "uid": 1, "gid": 100, "text": "晚的",
          "due": (now + dt.timedelta(hours=2)).isoformat(timespec="seconds")},
@@ -146,6 +155,27 @@ def test_format_list_only_mine_and_sorted():
 
 def test_format_list_empty():
     assert "没有待提醒" in rm._format_list([], 1)
+
+
+def test_group_remind_does_not_expose_private_or_other_group_reminders(monkeypatch):
+    data = _with_store(monkeypatch, [
+        {"id": 1, "uid": 7, "gid": None, "text": "私聊内容", "due": "x"},
+        {"id": 2, "uid": 7, "gid": 100, "text": "本群事项", "due": "x"},
+        {"id": 3, "uid": 7, "gid": 200, "text": "另一群内容", "due": "x"},
+    ])
+    monkeypatch.setattr(rm, "GroupMessageEvent", SimpleNamespace)
+    finish = AsyncMock(side_effect=FinishedException)
+    monkeypatch.setattr(rm.remind_cmd, "finish", finish)
+    event = SimpleNamespace(user_id=7, group_id=100)
+    with pytest.raises(FinishedException):
+        asyncio.run(rm.handle_remind(event, Message("list")))
+    listed = finish.await_args.args[0]
+    assert "本群事项" in listed
+    assert "私聊内容" not in listed and "另一群内容" not in listed
+    with pytest.raises(FinishedException):
+        asyncio.run(rm.handle_remind(event, Message("cancel 1")))
+    assert "私聊内容" not in finish.await_args.args[0]
+    assert [record["id"] for record in data["reminders"]] == [1, 2, 3]
 
 
 # ── 账本并发：发送 await 期间的取消不被旧账本复活 ──────────

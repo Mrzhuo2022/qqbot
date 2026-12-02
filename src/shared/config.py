@@ -29,7 +29,7 @@ class Config(BaseModel):
     llm_fallback_base_url: str = ""
     llm_fallback_api_key: str = ""
     llm_fallback_model: str = ""
-    # 单次 LLM 调用超时（秒）；本地大模型/高峰期慢就调大
+    # 一次 LLM 请求的总时限（秒），含主备切换和重试
     llm_timeout: int = 90
     # 会话记忆/群聊上下文的保留天数：超过 N 天没更新自动清理（0 = 永久保留）
     llm_history_ttl_days: int = 14
@@ -238,7 +238,7 @@ class Config(BaseModel):
 
     # ── 长期记忆 ──
     memory_enabled: bool = True
-    # 每人最多记住多少条事实
+    # 每个用户在各个会话范围内最多保留多少条事实
     memory_max_facts: int = 20
     # 每次对话给 LLM 注入多少条事实（< 上限，避免提示词过长）
     memory_prompt_facts: int = 8
@@ -249,15 +249,19 @@ class Config(BaseModel):
 plugin_config = get_plugin_config(Config)
 
 
+def onebot_token_configured() -> bool:
+    return plugin_config.onebot_access_token.strip().lower() not in ("", "please-change-me")
+
+
 def log_config_warnings() -> None:
     """启动时把容易踩坑的配置打出来（只提示，不阻断启动）。"""
     import logging
 
     log = logging.getLogger("config")
-    if not plugin_config.onebot_access_token:
+    if not onebot_token_configured():
         log.warning(
-            "onebot_access_token 为空：反向 WebSocket 没有鉴权，"
-            "建议在 .env 里配一个随机字符串（NapCat 侧填同一个）"
+            "onebot_access_token 为空或仍为示例值：请在 .env 配置随机令牌，"
+            "并在 OneBot 协议端填写相同的值"
         )
     if not plugin_config.llm_api_key:
         log.warning(

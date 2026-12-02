@@ -98,7 +98,7 @@ def test_proactive_speak_sends_with_quote(monkeypatch):
     captured = _patch_llm(monkeypatch, reply="这歌是周杰伦的吧")
     recorded = []
     monkeypatch.setattr(
-        pc.group_context, "append", lambda gid, who, text: recorded.append((gid, who, text))
+        pc.group_context, "append", lambda gid, who, text, **kw: recorded.append((gid, who, text))
     )
     bot = FakeBot()
     lines = [f"用户{i}：消息{i}" for i in range(5)]

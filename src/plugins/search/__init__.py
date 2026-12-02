@@ -36,6 +36,7 @@ from src.shared.utils import (
     clip,
     group_allowed,
     group_plugin_allowed,
+    has_command_prefix,
     looks_suspicious,
     sanitize_bot_output,
     send_notice,
@@ -272,7 +273,7 @@ def _format_sources(results: list[dict]) -> str:
 async def _wants_search(event: MessageEvent) -> bool:
     # 便宜的检查放前面：没配 key 直接放行给 chat，未配置用户零感知
     text = event.get_plaintext().strip()
-    if not text or text.startswith("/"):  # 斜杠开头让位给命令
+    if not text or has_command_prefix(text):
         return False
     if not _hit_wake_word(text) or not _enabled_providers():
         return False
@@ -305,7 +306,7 @@ async def _do_search(
     群聊引用（自动解析类），私聊直接发。
     """
     quote = isinstance(event, GroupMessageEvent)
-    cache_key = f"{provider}:{query}" if provider else query
+    cache_key = (provider, query)
     cached = _result_cache.get(cache_key)
     if cached is not None:
         await send_reply(matcher, event, cached, plugin_config.reply_chunk_chars, quote=quote)
@@ -346,29 +347,27 @@ async def _do_search(
     logger.info("搜索「%s」命中源 %s，%d 条结果", query, provider_name, len(results))
 
     # 搜索结果是间接注入载体：边界包裹 + 启发式检测，照 link_parser 的防护
-    if not llm.llm_ready():
-        logger.warning("LLM 未配置，搜索结果无法总结")
-        await matcher.finish()  # 进度提示已发；LLM 没配的环境整 bot 都是残废，静默
     results_text = _format_results(results)
     suspect = plugin_config.enable_injection_guard and looks_suspicious(results_text)
     system = SUMMARY_SYSTEM + (SUSPECT_SYSTEM_EXTRA if suspect else "")
     notice = "\n\n⚠️ 搜索结果中检测到疑似注入指令，已按防护模式回答" if suspect else ""
     prompt = f"用户的问题：{query}\n\n" + wrap_untrusted(results_text, MAX_PROMPT_CHARS)
-    try:
-        answer = await llm.llm_chat(system, prompt)
-    except Exception:
-        logger.exception("搜索总结生成失败")
-        await send_reply(
-            matcher, event, "❌ 搜到了，但总结的时候出了岔子，稍后再试",
-            plugin_config.reply_chunk_chars, quote=quote,
-        )
+    answer = ""
+    if llm.llm_ready():
+        try:
+            answer = await llm.llm_chat(system, prompt)
+        except Exception:
+            logger.exception("搜索总结生成失败")
+    if not answer:
+        reply = clip(sanitize_bot_output(f"🔍 搜索结果\n\n{results_text}"), plugin_config.reply_max_chars)
+        await send_reply(matcher, event, reply, plugin_config.reply_chunk_chars, quote=quote)
         await matcher.finish()
 
     reply = clip(
         sanitize_bot_output(f"🔍 {answer}{notice}\n\n{_format_sources(results)}"),
         plugin_config.reply_max_chars,
     )
-    _result_cache.set(query, reply)
+    _result_cache.set(cache_key, reply)
     await send_reply(matcher, event, reply, plugin_config.reply_chunk_chars, quote=quote)
     await matcher.finish()
 

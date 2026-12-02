@@ -67,9 +67,9 @@ USAGE = (
 def parse_duration(spec: str) -> int | None:
     """时长字符串 → 秒；纯数字按分钟。解析不出或超出范围返回 None。"""
     spec = spec.strip().lower()
-    if not spec:
+    if not spec or len(spec) > 64:
         return None
-    if spec.isdigit():
+    if spec.isdecimal():
         secs = int(spec) * 60
     else:
         total, pos = 0.0, 0
@@ -88,7 +88,7 @@ def parse_duration(spec: str) -> int | None:
 
 def _load() -> list[dict]:
     data = get_setting(STORE_KEY, [])
-    return [r for r in data if isinstance(r, dict) and "id" in r] if isinstance(data, list) else []
+    return [r.copy() for r in data if isinstance(r, dict) and "id" in r] if isinstance(data, list) else []
 
 
 def _save(reminders: list[dict]) -> None:
@@ -97,6 +97,17 @@ def _save(reminders: list[dict]) -> None:
 
 def _job_id(rid: int) -> str:
     return f"remind:{rid}"
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(scheduler.timezone)
+
+
+def _due(value: str) -> dt.datetime:
+    due = dt.datetime.fromisoformat(value)
+    if due.utcoffset() is None:
+        raise ValueError("提醒时间必须包含时区")
+    return due.astimezone(scheduler.timezone)
 
 
 async def _fire(rid: int) -> None:
@@ -135,7 +146,7 @@ async def _fire(rid: int) -> None:
         _save(reminders)
     scheduler.add_job(
         _fire, "date",
-        run_date=dt.datetime.now() + dt.timedelta(seconds=60),
+        run_date=_now() + dt.timedelta(seconds=60),
         args=[rid], id=_job_id(rid), replace_existing=True,
     )
 
@@ -143,11 +154,11 @@ async def _fire(rid: int) -> None:
 def _reschedule_all() -> None:
     """启动时把没响的提醒重新挂上调度器；停机太久的过期提醒直接丢弃。"""
     reminders = _load()
-    now = dt.datetime.now()
+    now = _now()
     alive = []
     for rec in reminders:
         try:
-            due = dt.datetime.fromisoformat(str(rec.get("due", "")))
+            due = _due(str(rec.get("due", "")))
         except ValueError:
             continue
         if due < now - STALE_AFTER:
@@ -172,17 +183,21 @@ remind_cmd = on_command(
 
 
 def _format_list(reminders: list[dict], uid: int) -> str:
-    mine = sorted((r for r in reminders if r["uid"] == uid), key=lambda r: r["due"])
+    mine = []
+    for record in reminders:
+        if record.get("uid") != uid:
+            continue
+        try:
+            due = _due(str(record.get("due", "")))
+        except ValueError:
+            due = None
+        mine.append((due, record))
     if not mine:
         return "你眼下没有待提醒的事～"
-    today = dt.date.today()
+    now = _now()
     lines = []
-    for r in mine:
-        try:
-            due = dt.datetime.fromisoformat(r["due"])
-            when = due.strftime("%H:%M") if due.date() == today else due.strftime("%m-%d %H:%M")
-        except ValueError:
-            when = "?"
+    for due, r in sorted(mine, key=lambda item: (item[0] is None, item[0] or now)):
+        when = due.strftime("%H:%M" if due.date() == now.date() else "%m-%d %H:%M") if due else "?"
         where = "群" if r.get("gid") else "私信"
         lines.append(f"#{r['id']} {when}（{where}）{r['text']}")
     return "你的提醒：\n" + "\n".join(lines)
@@ -191,25 +206,33 @@ def _format_list(reminders: list[dict], uid: int) -> str:
 @remind_cmd.handle()
 async def handle_remind(event: MessageEvent, args: Message = CommandArg()):
     raw = args.extract_plain_text().strip()
+    group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
     tokens = raw.split(maxsplit=1)
     head = tokens[0].lower() if tokens else ""
     rest = tokens[1].strip() if len(tokens) > 1 else ""
 
     if head in ("list", "ls", "列表"):
-        await remind_cmd.finish(_format_list(_load(), event.user_id))
+        records = _load()
+        if group_id is not None:
+            records = [r for r in records if r.get("gid") == group_id]
+        await remind_cmd.finish(_format_list(records, event.user_id))
 
     if head in ("cancel", "del", "rm", "取消"):
-        if not rest.isdigit():
+        if not rest.isdecimal() or len(rest) > 18:
             await remind_cmd.finish("要取消哪条？/remind cancel 编号（list 里能看到）")
         rid = int(rest)
         async with _remind_lock:
             reminders = _load()
             rec = next(
-                (r for r in reminders if r["id"] == rid and r["uid"] == event.user_id),
+                (
+                    r for r in reminders
+                    if r["id"] == rid and r["uid"] == event.user_id
+                    and (group_id is None or r.get("gid") == group_id)
+                ),
                 None,
             )
             if rec is None:
-                await remind_cmd.finish("没找到你的这条提醒（只能取消自己的）")
+                await remind_cmd.finish("这里找不到你的这条提醒，可私聊查看全部提醒")
             _save([r for r in reminders if r["id"] != rid])
         try:
             scheduler.remove_job(_job_id(rid))
@@ -220,7 +243,8 @@ async def handle_remind(event: MessageEvent, args: Message = CommandArg()):
     if not raw:
         await remind_cmd.finish(USAGE)
 
-    spec, _, text = raw.partition(" ")
+    fields = raw.split(maxsplit=1)
+    spec, text = fields if len(fields) == 2 else (raw, "")
     secs = parse_duration(spec)
     if secs is None or not text:
         await remind_cmd.finish(USAGE)
@@ -235,11 +259,11 @@ async def handle_remind(event: MessageEvent, args: Message = CommandArg()):
 
         rid = int(get_setting("remind:next_id", 1))
         set_setting("remind:next_id", rid + 1)
-        due = dt.datetime.now() + dt.timedelta(seconds=secs)
+        due = _now() + dt.timedelta(seconds=secs)
         rec = {
             "id": rid,
             "uid": event.user_id,
-            "gid": event.group_id if isinstance(event, GroupMessageEvent) else None,
+            "gid": group_id,
             "text": text,
             "due": due.isoformat(timespec="seconds"),
             "retries": 0,

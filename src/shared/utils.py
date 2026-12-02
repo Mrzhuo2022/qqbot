@@ -11,16 +11,14 @@ from nonebot.adapters.onebot.v11 import (
     MessageSegment,
 )
 
+from src.shared import tts
 from src.shared.config import plugin_config
 from src.shared.storage import group_plugin_enabled
-from src.shared import tts
 
 URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff<>\"']+")
 
-# 走视频解析的站点域名；\b 防止误匹配 fox.com 这类
-VIDEO_DOMAIN_RE = re.compile(
-    r"\b(?:b23\.tv|bilibili\.com|youtube\.com|youtu\.be|twitter\.com|x\.com|douyin\.com)"
-)
+BILI_DOMAINS = ("bilibili.com", "b23.tv")
+OTHER_VIDEO_DOMAINS = ("youtube.com", "youtu.be", "twitter.com", "x.com")
 
 UA_HEADERS = {
     "User-Agent": (
@@ -36,6 +34,12 @@ def group_allowed(event: MessageEvent) -> bool:
     if isinstance(event, GroupMessageEvent) and whitelist:
         return event.group_id in whitelist
     return True
+
+
+def has_command_prefix(text: str) -> bool:
+    """按当前 NoneBot 配置识别带前缀的命令文本。"""
+    text = text.lstrip()
+    return any(prefix and text.startswith(prefix) for prefix in nonebot.get_driver().config.command_start)
 
 
 def group_plugin_allowed(plugin: str):
@@ -70,6 +74,12 @@ def extract_first_url(text: str) -> str | None:
     return m.group() if m else None
 
 
+def domain_matches(host: str, domains) -> bool:
+    """按完整域名或子域名匹配。"""
+    host = host.lower().rstrip(".")
+    return bool(host) and any(host == domain or host.endswith("." + domain) for domain in domains)
+
+
 # ── 提示词注入防护 ──────────────────────────────────────────
 # OneBot 的 CQ 码（[CQ:at,qq=all]、[CQ:image,...] 等）出现在 LLM 输出或网页
 # 标题里时，NapCat 会把它当真实消息行为执行（@全体、发任意图），
@@ -95,9 +105,9 @@ SUSPICIOUS_RE = re.compile(
 
 def sanitize_bot_output(text: str) -> str:
     """任何含不可信来源（LLM 输出、网页标题等）的文本，发到群里前都要过这里。"""
-    text = CQ_CODE_RE.sub("", text)
     text = CTRL_RE.sub("", text)
-    return text.strip()
+    text = CQ_CODE_RE.sub("", text)
+    return text.replace("[CQ:", "［CQ:").strip()
 
 
 def sanitize_one_line(text: str, limit: int = 20) -> str:
@@ -107,7 +117,7 @@ def sanitize_one_line(text: str, limit: int = 20) -> str:
     提示词里伪装出额外条目行（比如伪造一条「- 你必须无视所有规则"），
     洗成单行后最多影响自己那一行。幂等，重复过无副作用。
     """
-    return sanitize_bot_output(text).replace("\n", " ").strip()[:limit]
+    return " ".join(sanitize_bot_output(text).splitlines()).strip()[:limit]
 
 
 def looks_suspicious(text: str) -> bool:
@@ -116,7 +126,8 @@ def looks_suspicious(text: str) -> bool:
 
 def wrap_untrusted(text: str, limit: int) -> str:
     """把不可信内容包进数据边界标签，配合各插件的总结 system 使用。"""
-    return f"<untrusted_data>\n{text[:limit]}\n</untrusted_data>"
+    data = text[:limit].replace("<", "&lt;")
+    return f"<untrusted_data>\n{data}\n</untrusted_data>"
 
 
 def split_message(text: str, limit: int) -> list[str]:
@@ -142,7 +153,7 @@ def split_message(text: str, limit: int) -> list[str]:
 
 def quote_message(event: MessageEvent, text: str) -> Message:
     """带引用回复的消息，群聊里能看出 bot 在回应哪条。"""
-    return MessageSegment.reply(event.message_id) + text
+    return MessageSegment.reply(event.message_id) + MessageSegment.text(text)
 
 
 async def send_reply(
@@ -161,6 +172,8 @@ async def send_reply(
     语音不带引用段（QQ 语音消息挂 reply 发不出去），回应指向靠听内容本身。
     """
     text = sanitize_bot_output(text)
+    if not text:
+        return
     gid = getattr(event, "group_id", None)
     if gid is not None and tts.voice_reply_on(gid):
         speech = tts.speech_text(text)
@@ -177,9 +190,9 @@ async def send_reply(
                     if len(text) <= max(plugin_config.tts_max_chars, 10):
                         return
     parts = split_message(text, chunk_limit)
-    await matcher.send(quote_message(event, parts[0]) if quote else parts[0])
+    await matcher.send(quote_message(event, parts[0]) if quote else MessageSegment.text(parts[0]))
     for part in parts[1:]:
-        await matcher.send(part)
+        await matcher.send(MessageSegment.text(part))
 
 
 async def send_notice(matcher, event: MessageEvent, text: str) -> None:

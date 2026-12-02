@@ -19,16 +19,22 @@ for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
 nonebot.init()
 
 driver = nonebot.get_driver()
+
+from src.shared.config import log_config_warnings, onebot_token_configured, plugin_config
+
+if not driver.config.host.is_loopback and not onebot_token_configured():
+    raise SystemExit("OneBot 监听非回环地址时，必须配置有效的 onebot_access_token")
+
 driver.register_adapter(OneBotV11Adapter)
 
 nonebot.load_plugins("src/plugins")
 
-# 这两个导入依赖 nonebot.init 完成后的配置，必须留在 init 之后（E402 在 pyproject 豁免）
-from src.shared import chat_store
-from src.shared.config import plugin_config
+# 依赖 nonebot.init 完成后的配置（E402 在 pyproject 豁免）
+from src.shared import chat_store, memory
 
-# 会话存储：建库/迁移旧 chat_history.json，启动时清一次过期会话
+# 创建当前版本的本地存储，清理过期会话
 chat_store.init()
+memory.init()
 if plugin_config.llm_history_ttl_days > 0:
     removed = chat_store.prune(plugin_config.llm_history_ttl_days)
     if removed:
@@ -37,21 +43,7 @@ if plugin_config.llm_history_ttl_days > 0:
             removed, plugin_config.llm_history_ttl_days,
         )
 
-# 首次部署容易漏配的项，启动时直接点出来
-from src.shared.config import log_config_warnings
-from src.shared.storage import legacy_group_offs
-
 log_config_warnings()
-
-# 旧版 /bot off 命令写进 settings.json 的群级开关已改由 .env 的
-# group_plugin_off 管理；有旧记录时点出来，提醒搬到配置里
-_legacy = legacy_group_offs()
-if _legacy:
-    logging.warning(
-        "settings.json 存在旧版群级开关 %s：群级开关已改由 .env 的 "
-        "group_plugin_off 配置（重启生效），这些旧记录不再生效",
-        _legacy,
-    )
 
 if __name__ == "__main__":
     nonebot.run()

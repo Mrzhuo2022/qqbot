@@ -5,6 +5,7 @@ import datetime as dt
 
 import src.plugins.daily_news as dn
 from src.plugins.daily_news import _extract_items
+from src.shared import daily_delivery
 from src.shared.config import plugin_config
 from src.shared.utils import parse_hhmm as _parse_hhmm
 
@@ -110,7 +111,8 @@ def test_push_news_marks_pushed_only_when_delivered(monkeypatch):
 
     monkeypatch.setattr(plugin_config, "daily_news_groups", [111, 222])
     saved: dict = {}
-    monkeypatch.setattr(dn, "set_setting", lambda k, v: saved.__setitem__(k, v))
+    monkeypatch.setattr(daily_delivery, "get_setting", saved.get)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: saved.__setitem__(k, v))
 
     async def fake_digest():
         return "📰 digest"
@@ -132,12 +134,12 @@ def test_push_news_marks_pushed_only_when_delivered(monkeypatch):
     monkeypatch.setattr(dn, "get_bot", lambda: FakeBot(ok=False))
     result = asyncio.run(dn.push_news(force=True))
     assert "0/2" in result
-    assert "news:last_push" not in saved
+    assert "news:delivery" not in saved
 
     monkeypatch.setattr(dn, "get_bot", lambda: FakeBot(ok=True))
     result = asyncio.run(dn.push_news(force=True))
     assert "2/2" in result
-    assert saved.get("news:last_push")
+    assert saved["news:delivery"][dn._today()] == ["group_id:111", "group_id:222"]
 
 
 # ── 定时推送失败自动重试 ──────────────────────────────────
@@ -159,23 +161,23 @@ def _patch_retry_env(monkeypatch, push_result):
 
 
 def test_auto_push_retries_when_all_failed(monkeypatch):
-    dn, scheduled = _patch_retry_env(monkeypatch, (0, "新闻源全都失败了"))
+    dn, scheduled = _patch_retry_env(monkeypatch, (0, 2, "新闻源全都失败了"))
     asyncio.run(dn._auto_push())
     assert scheduled == [([1], "daily_news_retry")]
 
 
 def test_auto_push_stops_at_retry_cap(monkeypatch):
-    dn, scheduled = _patch_retry_env(monkeypatch, (0, "新闻源全都失败了"))
+    dn, scheduled = _patch_retry_env(monkeypatch, (0, 2, "新闻源全都失败了"))
     asyncio.run(dn._auto_push(retries=dn.PUSH_RETRIES))
     assert scheduled == []
 
 
 def test_auto_push_no_retry_when_pushed_or_no_attempt(monkeypatch):
-    dn, scheduled = _patch_retry_env(monkeypatch, (-1, "今天已经推送过了"))
+    dn, scheduled = _patch_retry_env(monkeypatch, (-1, 0, "今天已经推送过了"))
     asyncio.run(dn._auto_push())
     assert scheduled == []
 
-    dn, scheduled = _patch_retry_env(monkeypatch, (2, "已推送到 2/2 个群"))
+    dn, scheduled = _patch_retry_env(monkeypatch, (2, 0, "已推送到 2/2 个群"))
     asyncio.run(dn._auto_push())
     assert scheduled == []
 
@@ -186,7 +188,7 @@ def test_push_news_respects_group_switch(monkeypatch):
     monkeypatch.setattr(plugin_config, "daily_news_groups", [111, 222, 333])
     # 群 222 在 group_plugin_off 里关掉了 news
     monkeypatch.setattr(plugin_config, "group_plugin_off", {222: ["news"]})
-    monkeypatch.setattr(dn, "set_setting", lambda k, v: None)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
     sent = []
 
     class FakeBot:

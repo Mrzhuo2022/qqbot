@@ -23,7 +23,8 @@ from nonebot_plugin_apscheduler import scheduler
 from src.shared import llm
 from src.shared.cache import TTLCache
 from src.shared.config import plugin_config
-from src.shared.storage import get_setting, group_plugin_enabled_id, set_setting
+from src.shared.daily_delivery import DailyDelivery, push_targets
+from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
     UA_HEADERS,
     clip,
@@ -37,6 +38,7 @@ from src.shared.utils import (
 )
 
 logger = logging.getLogger("daily_news")
+_delivery = DailyDelivery("news")
 
 FALLBACK_APIS = [
     "https://news.topurl.cn/api",
@@ -140,58 +142,61 @@ async def build_digest() -> str | None:
     return digest
 
 
-async def _push_news(force: bool = False) -> tuple[int, str]:
-    """推送核心，返回 (成功群数, 描述)；提前退出（已推过/无目标）成功数为 -1。"""
-    if not force and get_setting("news:last_push") == _today():
-        return -1, "今天已经推送过了"
-    targets = [
+async def _push_news(force: bool = False) -> tuple[int, int, str]:
+    """返回 (本次送达数, 待重试数, 描述)。无待处理目标时送达数为 -1。"""
+    targets = push_targets(
         g
         for g in (plugin_config.daily_news_groups or plugin_config.group_whitelist)
         if group_plugin_enabled_id(g, "news")
-    ]
+    )
     if not targets:
-        return -1, "没有推送目标：请配置 daily_news_groups 或 group_whitelist"
-    digest = await build_digest()
-    if digest is None:
-        return 0, "新闻源全都失败了，稍后再试"
-    try:
-        bot = get_bot()
-    except Exception:
-        return 0, "没有已连接的 QQ，推送失败"
-    ok = 0
-    for gid in targets:
+        return -1, 0, "没有推送目标：请配置 daily_news_groups 或 group_whitelist"
+    async with _delivery.lock:
+        date = _today()
+        pending = _delivery.pending(date, targets, force=force)
+        if not pending:
+            return -1, 0, "今天已经推送过了"
+        digest = await build_digest()
+        if digest is None:
+            return 0, len(pending), "新闻源全都失败了，稍后再试"
         try:
-            await bot.call_api("send_group_msg", group_id=gid, message=digest)
-            ok += 1
+            bot = get_bot()
         except Exception:
-            logger.exception("推送到群 %s 失败", gid)
-        await asyncio.sleep(1)
-    if ok:
-        # 一个群都没发出去就不记标记，稍后还能 /news push 重试
-        set_setting("news:last_push", _today())
-    return ok, f"已推送到 {ok}/{len(targets)} 个群"
+            return 0, len(pending), "没有已连接的 QQ，推送失败"
+        ok = 0
+        for target in pending:
+            _, gid = target
+            try:
+                await bot.call_api("send_group_msg", group_id=gid, message=digest)
+            except Exception:
+                logger.exception("推送到群 %s 失败", gid)
+            else:
+                _delivery.complete(date, target)
+                ok += 1
+            await asyncio.sleep(1)
+        return ok, len(pending) - ok, f"已推送到 {ok}/{len(pending)} 个群"
 
 
 async def push_news(force: bool = False) -> str:
-    return (await _push_news(force))[1]
+    return (await _push_news(force))[2]
 
 
-# 定时推送全军覆没时（源挂了/bot 掉线）的自动重试：每 30 分钟一次，最多 3 次
+# 定时推送失败时每 30 分钟补发未送达目标，最多 3 次
 PUSH_RETRIES = 3
 RETRY_DELAY_MIN = 30
 
 
 async def _auto_push(retries: int = 0) -> None:
-    ok, msg = await _push_news()
+    _, failed, msg = await _push_news()
     logger.info("定时新闻推送：%s", msg)
-    if ok == 0 and retries < PUSH_RETRIES:
-        run_at = dt.datetime.now() + dt.timedelta(minutes=RETRY_DELAY_MIN)
+    if failed and retries < PUSH_RETRIES:
+        run_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=RETRY_DELAY_MIN)
         scheduler.add_job(
             _auto_push, "date", run_date=run_at, args=[retries + 1],
             id="daily_news_retry", replace_existing=True,
         )
-        logger.info("全部失败，%s 自动重试（第 %d/%d 次）",
-                    run_at.strftime("%H:%M"), retries + 1, PUSH_RETRIES)
+        logger.info("%d 个群待补发，%d 分钟后重试（第 %d/%d 次）",
+                    failed, RETRY_DELAY_MIN, retries + 1, PUSH_RETRIES)
 
 
 def _register_job() -> None:

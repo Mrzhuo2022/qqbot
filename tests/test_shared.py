@@ -57,6 +57,25 @@ def test_json_store_remove(tmp_path):
     assert JsonStore(path).get("k") is None
 
 
+def test_json_store_recovers_from_non_object_root(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text("[]", encoding="utf-8")
+    store = JsonStore(path)
+    store.set("delivered", True)
+    assert JsonStore(path).get("delivered") is True
+
+
+def test_rate_limiter_removes_inactive_keys(monkeypatch):
+    from src.shared import rate_limit
+
+    limiter = RateLimiter(2, 60)
+    monkeypatch.setattr(rate_limit.time, "monotonic", lambda: 100.0)
+    assert limiter.check("old")
+    monkeypatch.setattr(rate_limit.time, "monotonic", lambda: 161.0)
+    assert limiter.check("new")
+    assert list(limiter._hits) == ["new"]
+
+
 def test_group_plugin_allowed_rule(monkeypatch):
     """命令类插件共用的「白名单+群级开关」规则：私聊放行，群聊按配置过滤。"""
     import asyncio

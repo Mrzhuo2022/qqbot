@@ -10,7 +10,7 @@ import time
 from nonebot import on_command
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 
-from src.shared import chat_store, group_context, llm, memory, tts
+from src.shared import group_context, llm, memory, tts
 from src.shared.config import plugin_config
 from src.shared.storage import (
     PLUGINS,
@@ -29,6 +29,7 @@ PLUGIN_NAMES = {
     "chat": "聊天",
     "link_parser": "链接",
     "video_parser": "视频",
+    "media_parser": "媒体解析",
     "forward_parser": "转发解析",
     "chat_analyze": "群聊分析",
     "quote": "一言",
@@ -154,38 +155,45 @@ async def handle_bot(event: MessageEvent):
         set_group_plugin_id(event.group_id, plugin, True)
         await bot_cmd.finish(f"已在本群开启：{PLUGIN_NAMES[plugin]} ✓")
 
-    if arg.isdigit() and len(arg) > 15:
-        # 超长数字串会让 SQLite 整型绑定抛 OverflowError，提前拦下
-        await bot_cmd.finish("QQ 号参数太长了，检查一下输入")
+    if action in ("memory", "forget") and arg and not (arg.isdecimal() and len(arg) <= 15):
+        await bot_cmd.finish("请输入有效的 QQ 号")
 
     if action == "memory":
-        target = int(arg) if arg.isdigit() else event.user_id
-        p = await asyncio.to_thread(memory.get_profile, target, 20)
+        if isinstance(event, GroupMessageEvent):
+            await bot_cmd.finish("请私聊发送 /bot memory [QQ] [群号] 查看档案")
+        target = int(arg) if arg else event.user_id
+        scope = parts[3] if len(parts) > 3 else ""
+        if scope and not (scope.isdecimal() and len(scope) <= 15 and int(scope) > 0):
+            await bot_cmd.finish("请输入有效的群号")
+        p = await asyncio.to_thread(
+            memory.get_profile, target, 20,
+            group_id=int(scope) if scope else None,
+        )
         lines = [
             f"QQ {target} 的档案：{p['nickname'] or '（未记录昵称）'}",
             f"首次互动：{p['first_seen'] or '—'}",
             f"最近互动：{p['last_seen'] or '—'}",
             f"对话次数：{p['chat_count']}",
-            "已知信息：",
+            f"长期事实（{'群 ' + scope if scope else '私聊'}）：",
             *( [f"- {f}" for f in p["facts"]] or ["（暂无）"] ),
         ]
         await send_reply(bot_cmd, event, "\n".join(lines), plugin_config.reply_chunk_chars, quote=False)
         await bot_cmd.finish()
 
     if action == "forget":
-        target = int(arg) if arg.isdigit() else event.user_id
+        target = int(arg) if arg else event.user_id
         m = await asyncio.to_thread(memory.forget_user, target)
-        s = await asyncio.to_thread(chat_store.forget_user_sessions, target)
+        sessions, group_lines = llm.forget_user_history(target)
         await bot_cmd.finish(
             f"已清除 QQ {target} 的记忆 ✓（事实 {m['facts']} 条、档案、"
-            f"活跃 {m['activity']} 条、对话历史 {s} 段）"
+            f"活跃 {m['activity']} 条、对话历史 {sessions} 段、群聊缓存 {group_lines} 条）"
         )
 
     await bot_cmd.finish(
         "用法：/bot status\n"
         "/bot clear [all]  清会话记忆\n"
         "/bot off|on <功能>  群级开关，如 /bot off 聊天、/bot on 生图、/bot off 语音\n"
-        "/bot memory [QQ]  查看长期记忆\n"
+        "/bot memory [QQ] [群号]  私聊查看长期记忆\n"
         "/bot forget [QQ]  删除长期记忆\n"
         "手动开关优先于 .env 的 group_plugin_off 默认值，重启不丢"
     )

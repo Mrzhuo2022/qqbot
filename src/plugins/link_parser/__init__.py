@@ -22,13 +22,15 @@ from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, Message
 from src.shared import llm
 from src.shared.cache import TTLCache
 from src.shared.config import plugin_config
-from src.shared.fetch import UnsafeURL, safe_fetch
+from src.shared.fetch import fetch_image, safe_fetch, web_host
 from src.shared.rate_limit import RateLimiter
 from src.shared.storage import group_plugin_enabled
 from src.shared.utils import (
+    BILI_DOMAINS,
+    OTHER_VIDEO_DOMAINS,
     UA_HEADERS,
-    VIDEO_DOMAIN_RE,
     clip,
+    domain_matches,
     extract_first_url,
     group_allowed,
     looks_suspicious,
@@ -79,18 +81,12 @@ SUSPECT_SYSTEM_EXTRA = (
 )
 
 
-def _domain_match(host: str, domains: list[str]) -> bool:
-    """域名后缀匹配：zhuanlan.zhihu.com 命中 zhihu.com。"""
-    host = (host or "").lower()
-    return any(host == d or host.endswith("." + d) for d in domains)
-
-
 def _host_whitelisted(url: str) -> bool:
     """域名后缀匹配白名单：zhuanlan.zhihu.com 命中 zhihu.com。
 
     白名单留空 = 不处理任何网页链接（等于关闭）。
     """
-    return _domain_match(urlparse(url).hostname, plugin_config.link_parser_whitelist)
+    return domain_matches(web_host(url), plugin_config.link_parser_whitelist)
 
 
 def _extract_images(page: str, base_url: str) -> list[str]:
@@ -174,7 +170,12 @@ async def _has_link(event: MessageEvent) -> bool:
         return False
     text = event.get_plaintext()
     url = extract_first_url(text)
-    if not url or VIDEO_DOMAIN_RE.search(text):
+    if not url:
+        return False
+    host = web_host(url)
+    if domain_matches(host, OTHER_VIDEO_DOMAINS):
+        return False
+    if domain_matches(host, BILI_DOMAINS) and not re.match(r"/read/cv\d+", urlparse(url).path):
         return False
     return _host_whitelisted(url)
 
@@ -184,10 +185,12 @@ link_matcher = on_message(rule=_has_link, priority=10)
 
 
 async def _send_images(images: list[str]) -> None:
-    """配图直接给 URL 让 QQ 客户端自己拉；一张失败就停，别连环刷屏。"""
+    """配图先做公网和体积校验，再交给协议端发送。"""
     for u in images:
         try:
-            await link_matcher.send(MessageSegment.image(u))
+            image = await fetch_image(u, headers=UA_HEADERS)
+            if image:
+                await link_matcher.send(MessageSegment.image(image[0]))
         except Exception:
             logger.warning("文章配图发送失败：%s", u)
             return
@@ -222,7 +225,13 @@ async def handle_link(event: MessageEvent):
     url = extract_first_url(event.get_plaintext())
     if not url:
         return
-    # 缓存命中不占限流额度：重复发的链接零成本秒回，限流只管真要调 LLM 的
+    if not _limiter.check(
+        event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
+    ):
+        logger.info("link_parser 触发限流")
+        await link_matcher.finish()
+
+    # 缓存只存解析结果，配图仍需下载，因此缓存命中也计入限流。
     # 缓存值是 (内容产出, 配图, 总结产出|None) 三元组；summary_only 平台的
     # 内容产出是空串，命中时别把空消息发出去
     cached = _summary_cache.get(url)
@@ -235,18 +244,12 @@ async def handle_link(event: MessageEvent):
             await send_reply(link_matcher, event, summary_reply, plugin_config.reply_chunk_chars)
         await link_matcher.finish()
 
-    if not _limiter.check(
-        event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
-    ):
-        logger.info("link_parser 触发限流，跳过 %s", url)
-        await link_matcher.finish()
-
     await send_notice(link_matcher, event, "⏳ 正在看看这个链接的内容…")
 
-    host = urlparse(url).hostname or ""
+    host = web_host(url)
     is_zhihu = bool(ZHIHU_HOST_RE.match(host))
     headers = UA_HEADERS
-    if is_zhihu:
+    if is_zhihu and web_host(url, secure=True):
         # 知乎网页端有浏览器 JS 质询（zse-ck），无登录态一律 403
         if not plugin_config.zhihu_cookie:
             await send_reply(
@@ -263,22 +266,7 @@ async def handle_link(event: MessageEvent):
 
     try:
         resp = await safe_fetch(url, headers=headers, timeout=20)
-        content_type = resp.headers.get("content-type", "").lower()
-        # 明确的二进制/媒体类型才跳过；xhtml/xml、text/*、缺 content-type 都试着解析
-        if content_type and not (
-            "html" in content_type or "xml" in content_type or content_type.startswith("text/")
-        ):
-            logger.info("非 HTML 内容，跳过：%s (%s)", url, content_type)
-            await send_reply(
-                link_matcher, event,
-                "❌ 这不是网页文章（可能是图片/PDF直链），没得总结",
-                plugin_config.reply_chunk_chars,
-            )
-            await link_matcher.finish()
-        page = resp.text[:MAX_TEXT_CHARS]
-    except UnsafeURL as e:
-        logger.warning("SSRF 防护拦截：%s", e)
-        return
+        resp.raise_for_status()
     except Exception as e:
         logger.warning("网页抓取失败 %s: %s", url, e)
         # 进度提示已经发出去了，失败也得给下文，别烂尾
@@ -289,8 +277,22 @@ async def handle_link(event: MessageEvent):
         )
         await link_matcher.finish()
 
+    content_type = resp.headers.get("content-type", "").lower()
+    if content_type and not (
+        "html" in content_type or "xml" in content_type or content_type.startswith("text/")
+    ):
+        await send_reply(
+            link_matcher, event,
+            "❌ 这不是网页文章（可能是图片/PDF直链），没得总结",
+            plugin_config.reply_chunk_chars,
+        )
+        await link_matcher.finish()
+    page = resp.text[:MAX_TEXT_CHARS]
+    final_url = str(resp.url)
     # 标题/作者/配图/正文提取都是 CPU 密集的同步操作，一起丢线程池跑
-    title, author, images, text = await asyncio.to_thread(_parse_page, page, url, is_zhihu)
+    title, author, images, text = await asyncio.to_thread(
+        _parse_page, page, final_url, bool(ZHIHU_HOST_RE.match(web_host(final_url))),
+    )
     if not text or len(text) < ARTICLE_MIN_CHARS:
         logger.info("正文提取失败或太短，跳过：%s", url)
         await send_reply(
@@ -302,7 +304,7 @@ async def handle_link(event: MessageEvent):
 
     # 输出形态按平台分流：公众号等长文只发总结（原文粘贴刷屏且排版全丢），
     # 其余平台先发原文内容+配图，AI 总结放最后
-    summary_only = _domain_match(host, plugin_config.link_parser_summary_only)
+    summary_only = domain_matches(host, plugin_config.link_parser_summary_only)
     content_reply = ""
     if not summary_only:
         shown = text[:CONTENT_MAX_CHARS]

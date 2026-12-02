@@ -3,6 +3,7 @@
 import asyncio
 
 import src.shared.llm as llm
+from src.shared import chat_store
 from src.shared.config import plugin_config
 
 
@@ -41,8 +42,7 @@ def test_shrink_compresses_into_summary(monkeypatch):
     assert history[0]["content"] == "m14"
 
 
-def test_shrink_falls_back_to_truncate_on_error(monkeypatch):
-    """摘要 LLM 挂了就退回截断，不能卡回复。"""
+def test_shrink_keeps_pending_history_on_error(monkeypatch):
     monkeypatch.setattr(plugin_config, "llm_max_context_rounds", 8)
     monkeypatch.setattr(plugin_config, "llm_history_compress", True)
     monkeypatch.setattr(plugin_config, "llm_compress_keep_rounds", 3)
@@ -55,12 +55,10 @@ def test_shrink_falls_back_to_truncate_on_error(monkeypatch):
     history = _msgs(20)
     summary = asyncio.run(llm._shrink_history(history, "原有摘要"))
     assert summary == "原有摘要"
-    assert len(history) == 16  # max_len 截断
-    assert history[0]["content"] == "m4"
+    assert history == _msgs(20)
 
 
-def test_shrink_falls_back_on_summary_timeout(monkeypatch):
-    """摘要超过 30 秒硬上限同样退回截断。"""
+def test_shrink_keeps_pending_history_on_summary_timeout(monkeypatch):
     monkeypatch.setattr(plugin_config, "llm_max_context_rounds", 8)
     monkeypatch.setattr(plugin_config, "llm_history_compress", True)
     monkeypatch.setattr(plugin_config, "llm_compress_keep_rounds", 3)
@@ -74,7 +72,7 @@ def test_shrink_falls_back_on_summary_timeout(monkeypatch):
     history = _msgs(20)
     summary = asyncio.run(llm._shrink_history(history, ""))
     assert summary == ""
-    assert len(history) == 16
+    assert history == _msgs(20)
 
 
 def test_shrink_disabled_truncates(monkeypatch):
@@ -85,3 +83,73 @@ def test_shrink_disabled_truncates(monkeypatch):
     summary = asyncio.run(llm._shrink_history(history, ""))
     assert len(history) == 16
     assert summary == ""
+
+
+def test_shrink_caps_keep_rounds_at_max(monkeypatch):
+    monkeypatch.setattr(plugin_config, "llm_max_context_rounds", 2)
+    monkeypatch.setattr(plugin_config, "llm_history_compress", True)
+    monkeypatch.setattr(plugin_config, "llm_compress_keep_rounds", 6)
+
+    async def summarize(*args):
+        return "旧对话"
+
+    monkeypatch.setattr(llm, "_summarize_history", summarize)
+    history = _msgs(6)
+    assert asyncio.run(llm._shrink_history(history, "")) == "旧对话"
+    assert history == _msgs(6)[-4:]
+
+
+def test_summary_batches_cover_all_consumed_messages(monkeypatch):
+    prompts = []
+
+    async def fake_chat(system, prompt):
+        prompts.append(prompt)
+        return "更新的摘要"
+
+    monkeypatch.setattr(llm, "llm_chat", fake_chat)
+    old_messages = _msgs(4)
+    old_messages[0]["content"] = "长" * 4500
+    old_messages[2]["content"] = "必须保留这条更正"
+    result = asyncio.run(llm._summarize_history("旧摘要", old_messages))
+    assert result == "更新的摘要"
+    assert len(prompts) >= 3
+    assert "旧摘要" in prompts[0] and "必须保留这条更正" in prompts[-1]
+    assert all(len(prompt) <= 3000 for prompt in prompts)
+
+
+def test_compaction_runs_off_reply_path_and_keeps_new_messages(monkeypatch, tmp_path):
+    chat_store.init(tmp_path / "chat.db")
+    monkeypatch.setattr(plugin_config, "llm_api_key", "test")
+    monkeypatch.setattr(plugin_config, "llm_max_context_rounds", 2)
+    monkeypatch.setattr(plugin_config, "llm_compress_keep_rounds", 1)
+    monkeypatch.setattr(plugin_config, "llm_history_compress", True)
+    monkeypatch.setattr(llm, "_pick_order", lambda _: ["main"])
+    monkeypatch.setattr(llm, "_channel", lambda *_: (None, "test"))
+    key = "p:501:501"
+    chat_store.save_session(key, _msgs(4))
+    tasks = []
+    monkeypatch.setattr(llm, "spawn", lambda coro: tasks.append(asyncio.create_task(coro)))
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def compact(*args):
+            started.set()
+            await release.wait()
+            return "完成的摘要"
+
+        async def reply(*args):
+            return "正常回复"
+
+        monkeypatch.setattr(llm, "_summarize_history", compact)
+        monkeypatch.setattr(llm, "_call_channel", reply)
+        assert await asyncio.wait_for(llm.llm_chat("sys", "第一条新消息", key), 1) == "正常回复"
+        await asyncio.wait_for(started.wait(), 1)
+        assert await llm.llm_chat("sys", "第二条新消息", key) == "正常回复"
+        release.set()
+        await asyncio.gather(*tasks)
+
+    asyncio.run(run())
+    history, summary = chat_store.load_session_full(key)
+    assert summary == "完成的摘要"
+    assert [m["content"] for m in history if m["role"] == "user"] == ["第一条新消息", "第二条新消息"]

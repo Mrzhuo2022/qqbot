@@ -1,8 +1,8 @@
-"""会话存储 SQLite 层测试（临时库，覆盖隔离/清理/迁移）。"""
-
-import json
+"""会话存储 SQLite 层测试，覆盖隔离、持久化和清理。"""
 
 import src.shared.chat_store as chat_store
+from src.shared import group_context
+from src.shared.config import plugin_config
 
 
 def test_session_roundtrip(tmp_path):
@@ -54,7 +54,7 @@ def test_delete_session_and_prefix(tmp_path):
 def test_prune_removes_stale_rows(tmp_path):
     chat_store.init(tmp_path / "chat.db")
     chat_store.save_session("g:1:100", [])
-    chat_store.save_group_lines(1, ["a：hi"])
+    group_context.append(1, "a", "hi", user_id=1, timestamp=1)
     # 手工把 updated_at 改旧来模拟"过期"
     with chat_store._lock:
         chat_store._db().execute(
@@ -70,36 +70,35 @@ def test_prune_removes_stale_rows(tmp_path):
     assert chat_store.load_group_lines(1) == []
 
 
+def test_expired_session_and_summary_are_invisible_before_prune(monkeypatch, tmp_path):
+    chat_store.init(tmp_path / "chat.db")
+    monkeypatch.setattr(plugin_config, "llm_history_ttl_days", 14)
+    key = "p:1:1"
+    chat_store.save_session(key, [{"role": "user", "content": "旧内容"}], "旧摘要")
+    with chat_store._lock, chat_store._db() as db:
+        db.execute("UPDATE sessions SET updated_at='2000-01-01T00:00:00' WHERE key=?", (key,))
+    assert chat_store.load_session_full(key) == ([], "")
+    assert not chat_store.update_session_compaction(
+        key, "旧摘要", [{"role": "user", "content": "旧内容"}], "不应写回",
+    )
+    chat_store.save_session(key, [{"role": "user", "content": "新内容"}])
+    assert chat_store.load_session_full(key) == ([{"role": "user", "content": "新内容"}], "")
+
+
 def test_group_lines_roundtrip(tmp_path):
     chat_store.init(tmp_path / "chat.db")
     assert chat_store.load_group_lines(42) == []
 
-    chat_store.save_group_lines(42, ["a：你好", "b：吃了吗"])
+    group_context.append(42, "a", "你好", user_id=1, timestamp=1)
+    group_context.append(42, "b", "吃了吗", user_id=2, timestamp=2)
+    chat_store.init(tmp_path / "chat.db")
     assert chat_store.load_group_lines(42) == ["a：你好", "b：吃了吗"]
     chat_store.delete_group_lines(42)
     assert chat_store.load_group_lines(42) == []
 
 
-def test_migrate_legacy_json(tmp_path):
-    """旧 chat_history.json 里的会话迁进库后，原文件改名 .bak。"""
-    legacy = {
-        "g:9:900": [{"role": "user", "content": "旧会话"}],
-        "p:800:800": [{"role": "user", "content": "旧私聊"}],
-    }
-    (tmp_path / "chat_history.json").write_text(
-        json.dumps(legacy, ensure_ascii=False), encoding="utf-8"
-    )
-
-    chat_store.init(tmp_path / "chat.db")
-
-    assert chat_store.session_count() == 2
-    assert chat_store.load_session("g:9:900") == [{"role": "user", "content": "旧会话"}]
-    assert (tmp_path / "chat_history.json.bak").exists()
-    assert not (tmp_path / "chat_history.json").exists()
-
-
 def test_summary_roundtrip(tmp_path):
-    """滚动摘要随会话存取；不带摘要的旧式保存不覆盖已有摘要。"""
+    """滚动摘要随会话存取，可显式清空。"""
     chat_store.init(tmp_path / "chat.db")
     msgs = [{"role": "user", "content": "我在准备考研"}]
     chat_store.save_session("g:1:100", msgs, "用户在准备考研，目标院校未定")
@@ -107,32 +106,10 @@ def test_summary_roundtrip(tmp_path):
     history, summary = chat_store.load_session_full("g:1:100")
     assert history == msgs
     assert summary == "用户在准备考研，目标院校未定"
-    assert chat_store.load_session("g:1:100") == msgs  # 兼容旧接口
+    assert chat_store.load_session("g:1:100") == msgs
 
-    # 摘要清空（压缩失败退回截断时会传空串以外的场景：这里验证显式覆盖）
     chat_store.save_session("g:1:100", msgs, "")
     assert chat_store.load_session_full("g:1:100")[1] == ""
-
-
-def test_migrate_add_summary_column(tmp_path):
-    """老库（无 summary 列）打开时自动补列，历史数据不丢。"""
-    import sqlite3
-
-    db = tmp_path / "chat.db"
-    conn = sqlite3.connect(db)
-    conn.executescript(
-        "CREATE TABLE sessions ("
-        "key TEXT PRIMARY KEY, updated_at TEXT NOT NULL, messages TEXT NOT NULL);"
-    )
-    conn.execute(
-        "INSERT INTO sessions VALUES('g:1:100','2020-01-01T00:00:00','[]')"
-    )
-    conn.commit()
-    conn.close()
-
-    chat_store.init(db)
-    assert chat_store.session_count() == 1
-    assert chat_store.load_session_full("g:1:100") == ([], "")
 
 
 def test_forget_user_sessions(tmp_path):

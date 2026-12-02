@@ -27,6 +27,8 @@ class JsonStore:
         if self.path.exists():
             try:
                 self._data = json.loads(self.path.read_text("utf-8"))
+                if not isinstance(self._data, dict):
+                    raise ValueError("状态文件的根节点必须是对象")
             except Exception:
                 logger.exception("状态文件损坏，重新创建：%s", self.path)
                 self._data = {}
@@ -41,16 +43,22 @@ class JsonStore:
         return self._data.get(key, default)
 
     def set(self, key: str, value) -> None:
-        self._data[key] = value
-        self.save()
+        updated = {**self._data, key: value}
+        self._save(updated)
+        self._data = updated
 
     def remove(self, key: str) -> None:
-        self._data.pop(key, None)
-        self.save()
+        updated = self._data.copy()
+        updated.pop(key, None)
+        self._save(updated)
+        self._data = updated
 
     def save(self) -> None:
+        self._save(self._data)
+
+    def _save(self, data: dict) -> None:
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._data, ensure_ascii=False), "utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
         tmp.replace(self.path)
 
 
@@ -79,7 +87,7 @@ def set_setting(key: str, value) -> None:
 
 # 所有支持群级开关的插件名（group_plugin_off 的合法值也来自这里）
 PLUGINS = (
-    "chat", "link_parser", "video_parser", "forward_parser",
+    "chat", "link_parser", "video_parser", "media_parser", "forward_parser",
     "chat_analyze", "quote", "news", "ainews", "hndaily", "search",
     "group_digest", "remind", "rank", "weather", "translate", "image_gen",
     "proactive", "voice",
@@ -113,12 +121,3 @@ def set_group_plugin_id(group_id: int, plugin: str, enabled: bool) -> None:
     data = dict(data) if isinstance(data, dict) else {}
     data[plugin] = enabled
     _settings_store.set(key, data)
-
-
-def legacy_group_offs() -> dict[int, list[str]]:
-    """旧版 /bot off 命令写进 settings.json 的开关（off:{群号}），迁移提示用。"""
-    return {
-        int(key[3:]): value
-        for key, value in _settings_store.data.items()
-        if key.startswith("off:") and isinstance(value, list) and value
-    }

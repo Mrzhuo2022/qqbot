@@ -1,13 +1,15 @@
 """QQ 侧群历史消息的拉取与解析（get_group_msg_history）。
 
 chat_analyze 的 /jev 与 group_digest 的晚报都用这里补拉消息：
-本地缓冲（group_context）只有最近 50 条且重启即空，QQ 侧才是全量来源。
+本地缓冲（group_context）每群只保留最近 50 条，QQ 侧提供更完整的历史。
 """
 
 import logging
 
 from nonebot.adapters import Bot
 from nonebot.adapters.onebot.v11 import Message
+
+from src.shared.utils import has_command_prefix
 
 logger = logging.getLogger("history")
 
@@ -52,7 +54,7 @@ async def fetch_group_lines(
 ) -> list[str] | None:
     """拉群最近消息整理成「谁：内容」行（旧→新）。
 
-    过滤 bot 自己的消息、/ 开头的命令和空消息，媒体段记占位标签；
+    过滤 bot 自己的消息、以命令前缀开头的消息和空消息，媒体段记占位标签；
     since_ts 不为 None 时只保留该 Unix 时间戳之后的消息（按天过滤用）。
     接口调用失败返回 None、当天确实没消息返回 []——调用方据此决定
     是否回退本地缓冲。
@@ -72,7 +74,7 @@ async def fetch_group_lines(
         if str(sender.get("user_id")) == str(self_id):
             continue
         text = segments_text(m.get("message") or m.get("raw_message"))
-        if not text or text.lstrip().startswith("/"):
+        if not text or has_command_prefix(text):
             continue
         who = sender.get("card") or sender.get("nickname") or str(sender.get("user_id") or "群成员")
         lines.append(f"{who}：{text[:100]}")
@@ -88,7 +90,7 @@ async def fetch_group_activity(
 ) -> dict[int, dict] | None:
     """拉群最近消息统计每人的发言条数（水群排行用）；接口失败返回 None。
 
-    口径与路过统计（memory.record_seen）一致：不算 bot 自己、不算 / 命令，
+    口径与路过统计（memory.record_seen）一致：不算 bot 自己、不算带前缀的命令，
     其余消息（含纯媒体）都计入；同一个人的昵称取最近一条消息里的。
     """
     try:
@@ -107,7 +109,7 @@ async def fetch_group_activity(
         if uid is None or str(uid) == str(self_id):
             continue
         text = segments_text(m.get("message") or m.get("raw_message"))
-        if text.lstrip().startswith("/"):
+        if has_command_prefix(text):
             continue
         try:
             uid = int(uid)

@@ -2,6 +2,8 @@
 
 import asyncio
 
+from nonebot import get_driver
+
 from src.shared import history
 
 
@@ -28,13 +30,15 @@ class FakeBot:
         raise RuntimeError(api)
 
 
-def test_fetch_filters_bot_self_commands_and_empty():
+def test_fetch_filters_bot_self_commands_and_empty(monkeypatch):
+    monkeypatch.setattr(get_driver().config, "command_start", {"/", "!"})
     bot = FakeBot([
         _msg(1, 888, "我是bot自己", card="机器人"),
         _msg(2, 1, "/news 命令"),
         _msg(3, 1, "  /斜杠空格也算命令"),
         _msg(4, 2, "正常聊天"),
         {"message_id": 5, "sender": {"user_id": 3}, "message": []},  # 无文字段
+        _msg(6, 1, "  !news 自定义前缀"),
     ])
     lines = asyncio.run(history.fetch_group_lines(bot, 10000, 888, 20))
     # 无 card/nickname 的发送者回退用 QQ 号当名字
@@ -79,7 +83,8 @@ def test_fetch_quiet_day_returns_empty_list():
     assert asyncio.run(history.fetch_group_lines(bot, 1, 2, 5)) == []
 
 
-def test_activity_tally_counts_and_filters():
+def test_activity_tally_counts_and_filters(monkeypatch):
+    monkeypatch.setattr(get_driver().config, "command_start", {"/", "!"})
     bot = FakeBot([
         _msg(1, 888, "我是bot自己", card="机器人"),
         _msg(2, 1, "/rank 命令"),
@@ -87,6 +92,7 @@ def test_activity_tally_counts_and_filters():
         {"message_id": 4, "sender": {"user_id": 1, "card": "小明"},
          "message": [{"type": "image", "data": {}}]},  # 纯媒体也算水群
         _msg(5, 2, "群友乙", card="阿乙"),
+        _msg(6, 1, "!rank 命令"),
     ])
     tally = asyncio.run(history.fetch_group_activity(bot, 1, 888, 50))
     assert tally[1] == {"nickname": "小明", "msgs": 2}

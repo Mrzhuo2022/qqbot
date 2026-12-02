@@ -15,7 +15,7 @@ HELP_TEXT = (
     "@我 + 文字/图片 —— 聊天（带记忆）；发链接/视频/合并转发会自动总结\n"
     "/help /帮助 —— 这个帮助\n"
     "/reset —— 清空和我的对话记忆\n"
-    "/profile —— 查看我记得你什么\n"
+    "/profile [群号] —— 私聊查看对应范围的记忆\n"
     "/forget —— 删掉我记住的你的信息\n"
     "/jev [N] /分析 —— 分析最近群聊（默认 1 条，/jev 5 看整体）\n"
     "/news —— 今日 60 秒新闻\n"
@@ -36,7 +36,7 @@ ADMIN_TEXT = (
     "/bot status —— 运行状态（含本群各功能开关）\n"
     "/bot clear [all] —— 清会话记忆\n"
     "/bot off|on <功能> —— 群级开关（如 /bot off 聊天）\n"
-    "/bot memory|forget [QQ] —— 查/删长期记忆\n"
+    "/bot memory [QQ] [群号] —— 私聊查看档案；/bot forget [QQ] —— 删除档案\n"
     "/news push · /ainews push · /digest push · /hndaily push —— 立即推送"
 )
 

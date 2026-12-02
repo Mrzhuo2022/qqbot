@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 
 from src.plugins import group_digest as gd
+from src.shared import daily_delivery
 from src.shared.config import plugin_config
 
 TS_TODAY = int(dt.datetime.combine(dt.date.today(), dt.time.min).timestamp()) + 3600
@@ -93,23 +94,24 @@ def test_build_digest_llm_error(monkeypatch):
     assert (digest, why) == (None, "error")
 
 
-def test_collect_today_falls_back_to_buffer(monkeypatch):
+def test_collect_today_falls_back_to_only_dated_current_messages(tmp_path):
     class DeadApiBot:
         self_id = 888
 
         async def call_api(self, api, **params):
             raise RuntimeError("no history api")
 
-    monkeypatch.setattr(gd.group_context, "recent", lambda gid, n: [f"用户1：缓冲{n}"])
-    lines = asyncio.run(gd._collect_today(DeadApiBot(), 10000))
-    assert lines == ["用户1：缓冲100"]
+    gd.group_context.init(tmp_path / "chat.db")
+    gd.group_context.append(10000, "一", "昨天", timestamp=TS_YESTERDAY)
+    gd.group_context.append(10000, "二", "今天", timestamp=TS_TODAY)
+    assert asyncio.run(gd._collect_today(DeadApiBot(), 10000)) == ["二：今天"]
 
 
 def test_push_digest_marks_pushed_only_when_delivered(monkeypatch):
     monkeypatch.setattr(plugin_config, "digest_groups", [111, 222])
     saved: dict = {}
-    monkeypatch.setattr(gd, "get_setting", lambda k, d=None: None)
-    monkeypatch.setattr(gd, "set_setting", lambda k, v: saved.__setitem__(k, v))
+    monkeypatch.setattr(daily_delivery, "get_setting", saved.get)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: saved.__setitem__(k, v))
     monkeypatch.setattr(gd, "group_plugin_enabled_id", lambda g, p: True)
 
     async def fake_digest(bot, gid):
@@ -124,20 +126,20 @@ def test_push_digest_marks_pushed_only_when_delivered(monkeypatch):
     monkeypatch.setattr(gd, "get_bot", lambda: FakeBot([], send_ok=False))
     result = asyncio.run(gd.push_digest(force=True))
     assert "0/2" in result
-    assert "digest:last_push" not in saved
+    assert "digest:delivery" not in saved
 
     ok_bot = FakeBot([])
     monkeypatch.setattr(gd, "get_bot", lambda: ok_bot)
     result = asyncio.run(gd.push_digest(force=True))
     assert "2/2" in result
-    assert saved.get("digest:last_push") == gd._today()
+    assert saved["digest:delivery"][gd._today()] == ["group_id:111", "group_id:222"]
     assert [p["group_id"] for p in ok_bot.sent] == [111, 222]
 
 
 def test_push_digest_skips_disabled_group(monkeypatch):
     monkeypatch.setattr(plugin_config, "digest_groups", [111, 222])
-    monkeypatch.setattr(gd, "get_setting", lambda k, d=None: None)
-    monkeypatch.setattr(gd, "set_setting", lambda k, v: None)
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, d=None: None)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
     # 群 222 关掉了晚报插件
     monkeypatch.setattr(gd, "group_plugin_enabled_id", lambda g, p: g != 222)
 
@@ -157,7 +159,10 @@ def test_push_digest_skips_disabled_group(monkeypatch):
 
 
 def test_push_digest_dedup_today(monkeypatch):
-    monkeypatch.setattr(gd, "get_setting", lambda k, d=None: gd._today())
+    monkeypatch.setattr(plugin_config, "digest_groups", [111])
+    monkeypatch.setattr(gd, "group_plugin_enabled_id", lambda g, p: True)
+    settings = {"digest:delivery": {gd._today(): ["group_id:111"]}}
+    monkeypatch.setattr(daily_delivery, "get_setting", settings.get)
     result = asyncio.run(gd.push_digest())
     assert "已经推过" in result
 
@@ -195,15 +200,10 @@ def test_auto_digest_no_retry_for_quiet_or_pushed(monkeypatch):
     asyncio.run(gd._auto_digest())
     assert scheduled == []
 
-    # 已推过 / 部分成功
+    # 已推过
     scheduled = _patch_retry_env(monkeypatch, (-1, 0, "今天已经推过了"))
     asyncio.run(gd._auto_digest())
     assert scheduled == []
-
-    scheduled = _patch_retry_env(monkeypatch, (1, 1, "晚报已推送到 1/2 个群，1 个群失败"))
-    asyncio.run(gd._auto_digest())
-    assert scheduled == []
-
 
 def test_auto_digest_stops_at_retry_cap(monkeypatch):
     scheduled = _patch_retry_env(monkeypatch, (0, 2, "全失败"))
@@ -213,8 +213,8 @@ def test_auto_digest_stops_at_retry_cap(monkeypatch):
 
 def test_push_digest_summary_separates_quiet_and_failed(monkeypatch):
     monkeypatch.setattr(plugin_config, "digest_groups", [111, 222])
-    monkeypatch.setattr(gd, "get_setting", lambda k, d=None: None)
-    monkeypatch.setattr(gd, "set_setting", lambda k, v: None)
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, d=None: None)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
     monkeypatch.setattr(gd, "group_plugin_enabled_id", lambda g, p: True)
 
     async def fake_digest(bot, gid):

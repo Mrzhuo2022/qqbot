@@ -1,13 +1,14 @@
 """SSRF 防护的地址判定测试（不依赖外网的纯函数部分）+ safe_fetch 流式行为。"""
 
 import asyncio
+import gzip
 
 import httpx
 import pytest
 
 from src.shared import fetch as fetch_mod
 from src.shared.config import plugin_config
-from src.shared.fetch import PayloadTooLarge, host_allowed, ip_allowed, safe_fetch, url_allowed
+from src.shared.fetch import PayloadTooLarge, UnsafeURL, ip_allowed, safe_fetch
 
 
 def test_ip_allowed_public():
@@ -23,6 +24,7 @@ def test_ip_allowed_blocks_private_ranges():
         "172.16.1.1",         # 内网 B
         "192.168.1.1",        # 内网 C
         "169.254.169.254",    # 云元数据 / 链路本地
+        "100.64.0.10",       # 运营商共享地址
         "0.0.0.0",            # 未指定
         "224.0.0.1",          # 组播
         "240.0.0.1",          # 保留
@@ -53,25 +55,24 @@ def test_ip_allowed_extra_nets_config(monkeypatch):
     assert not ip_allowed("198.18.40.243")
 
 
-def test_host_allowed_ip_literal():
-    assert host_allowed("8.8.8.8")
-    assert not host_allowed("127.0.0.1")
-    assert not host_allowed("192.168.1.100")
+def test_resolve_public_ips_ip_literal():
+    assert fetch_mod._resolve_public_ips("8.8.8.8") == ["8.8.8.8"]
+    assert not fetch_mod._resolve_public_ips("127.0.0.1")
+    assert not fetch_mod._resolve_public_ips("192.168.1.100")
 
 
 def test_host_allowed_localhost_resolves_to_loopback():
     # hosts 文件解析，不依赖外网
-    assert not host_allowed("localhost")
+    assert not fetch_mod._resolve_public_ips("localhost")
 
 
-def test_url_allowed_scheme_and_host():
-    assert not url_allowed("ftp://example.com/x")
-    assert not url_allowed("http://")
-    assert not url_allowed("notaurl")
-    # 内网字面量直接拒绝
-    assert not url_allowed("http://127.0.0.1:8080/onebot/v11/ws")
-    assert not url_allowed("http://169.254.169.254/latest/meta-data/")
-    assert not url_allowed("http://[::1]:8080/")
+@pytest.mark.parametrize("url", [
+    "ftp://example.com/x", "http://", "notaurl", "https://user:pass@example.com/",
+    "http://127.0.0.1:8080/", "http://169.254.169.254/", "http://[::1]:8080/",
+])
+def test_safe_fetch_rejects_invalid_or_nonpublic_url(url):
+    with pytest.raises(UnsafeURL):
+        asyncio.run(safe_fetch(url))
 
 
 # ── safe_fetch：流式读取、体积上限、重定向 ────────────────
@@ -79,7 +80,7 @@ def test_url_allowed_scheme_and_host():
 
 @pytest.fixture
 def allow_all_urls(monkeypatch):
-    monkeypatch.setattr(fetch_mod, "url_allowed", lambda url: True)
+    monkeypatch.setattr(fetch_mod, "_resolve_public_ips", lambda host: ["8.8.8.8"])
 
 
 def test_safe_fetch_roundtrip(allow_all_urls):
@@ -154,10 +155,13 @@ def test_safe_fetch_default_limit_from_config(allow_all_urls, monkeypatch):
 def test_safe_fetch_read_body_false_skips_content(allow_all_urls):
     """read_body=False：正文不读不解码（坏压缩数据也带不动），仍拿到最终 URL。"""
 
+    reads = []
+
     async def handler(request: httpx.Request) -> httpx.Response:
         # 异步流式响应，模拟「声称 gzip 实际是坏数据」的服务端
         async def bad_body():
-            yield b"\x1f\x8bgarbage"
+            reads.append(True)
+            yield b"plain text"
 
         return httpx.Response(200, headers={"content-encoding": "gzip"}, content=bad_body())
 
@@ -172,24 +176,27 @@ def test_safe_fetch_read_body_false_skips_content(allow_all_urls):
     assert resp.status_code == 200
     assert resp.content == b""  # 正文被跳过
     assert str(resp.url) == "https://example.com/redirect-target"
+    assert not reads
 
-    # 对照：默认 read_body=True 读到这段坏压缩数据直接炸
-    with pytest.raises(httpx.DecodingError):
-        asyncio.run(
-            safe_fetch("https://example.com/redirect-target", _transport=transport)
-        )
+    # 正文模式在服务端谎报 gzip 时回读原始字节，即使重定向额度为零。
+    resp = asyncio.run(
+        safe_fetch("https://example.com/redirect-target", max_redirects=0, _transport=transport)
+    )
+    assert resp.content == b"plain text"
+    assert len(reads) == 2
 
 
 def test_safe_fetch_read_body_false_still_validates_redirects(monkeypatch):
     """read_body=False 的重定向逐跳校验照常：跳到内网一样拒绝。"""
-    from src.shared.fetch import UnsafeURL
-
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"location": "http://127.0.0.1/x"})
 
     # 第一跳放行，仅 127.0.0.1 走拒绝路径；断言错误信息证明是第二跳拒的
     # 内网目标，而不是第一跳 DNS 失败碰巧抛错（离线环境也能测准）
-    monkeypatch.setattr(fetch_mod, "url_allowed", lambda u: "127.0.0.1" not in u)
+    monkeypatch.setattr(
+        fetch_mod, "_resolve_public_ips",
+        lambda host: [] if host == "127.0.0.1" else ["8.8.8.8"],
+    )
     with pytest.raises(UnsafeURL) as ei:
         asyncio.run(
             safe_fetch(
@@ -200,3 +207,47 @@ def test_safe_fetch_read_body_false_still_validates_redirects(monkeypatch):
             )
         )
     assert "127.0.0.1" in str(ei.value)
+
+
+@pytest.mark.parametrize("redirect", [
+    "http://example.com/final", "https://example.com:8443/final", "https://other.example/final",
+])
+def test_fetch_pins_ip_and_strips_credentials_on_origin_change(allow_all_urls, redirect):
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={
+                "location": redirect, "set-cookie": "session=server; Path=/",
+            })
+        return httpx.Response(200, content=b"ok")
+
+    resp = asyncio.run(safe_fetch(
+        "https://example.com/start", _transport=httpx.MockTransport(handler),
+        headers={"cookie": "session=client", "authorization": "Bearer token", "referer": "source"},
+    ))
+    first, second = requests
+    assert first.url.host == second.url.host == "8.8.8.8"
+    assert first.headers["host"] == "example.com"
+    assert first.extensions["sni_hostname"] == "example.com"
+    assert first.headers["cookie"] == "session=client"
+    assert second.headers["host"] == httpx.URL(redirect).netloc.decode()
+    assert not {"cookie", "authorization", "referer"}.intersection(second.headers)
+    assert str(resp.url) == redirect
+
+
+def test_bounded_gzip_decoding(allow_all_urls):
+    body = b"x" * 100_000
+
+    def handler(request):
+        async def chunks():
+            yield gzip.compress(body)
+
+        return httpx.Response(200, headers={"content-encoding": "gzip"}, content=chunks())
+
+    transport = httpx.MockTransport(handler)
+    response = asyncio.run(safe_fetch("https://example.com/", _transport=transport))
+    assert response.content == body
+    with pytest.raises(PayloadTooLarge):
+        asyncio.run(safe_fetch("https://example.com/", max_bytes=1024, _transport=transport))

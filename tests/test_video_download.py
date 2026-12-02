@@ -1,17 +1,33 @@
 """B站视频下载的文件解析测试（不联网，只测落盘文件判定逻辑）。"""
 
 import asyncio
+from types import SimpleNamespace
 from typing import ClassVar
+from unittest.mock import AsyncMock
 
 import pytest
+from nonebot.adapters.onebot.v11 import MessageSegment
+from nonebot.adapters.onebot.v11.exception import ActionFailed, NetworkError
 
+from src.plugins import media_parser, video_parser
 from src.plugins.video_parser import (
     _aid_to_bvid,
-    _resolve_bvid,
+    _resolve_bili_video,
     _resolve_video_file,
     bili_url_from_json_card,
     bili_url_from_text,
 )
+from src.shared.config import plugin_config
+from src.shared.fetch import PayloadTooLarge, UnsafeURL
+
+
+def test_video_rule_yields_to_matched_commands():
+    event = SimpleNamespace(
+        get_plaintext=lambda: "BV1U8tz6AE1o",
+        message=[],
+    )
+    assert asyncio.run(video_parser._has_video_url(event, command=None))
+    assert not asyncio.run(video_parser._has_video_url(event, command=("remind",)))
 
 
 def test_resolve_returns_existing_file(tmp_path):
@@ -39,6 +55,111 @@ def test_resolve_falls_back_to_filename_key(tmp_path):
     f = tmp_path / "BV456.mp4"
     f.write_bytes(b"x" * 50)
     assert _resolve_video_file({"_filename": str(f)}, max_mb=10) == f
+
+
+@pytest.fixture
+def bili_send_setup(monkeypatch, tmp_path):
+    monkeypatch.setattr(video_parser, "VIDEO_DIR", tmp_path)
+    monkeypatch.setattr(video_parser, "_dl_limiter", SimpleNamespace(check=lambda _: True))
+    monkeypatch.setattr(
+        video_parser, "get_driver",
+        lambda: SimpleNamespace(config=SimpleNamespace(api_timeout=30.0)),
+    )
+    monkeypatch.setattr(plugin_config, "bili_video_keep", False)
+    monkeypatch.setattr(plugin_config, "bili_video_silent", True)
+
+    def download(video, directory):
+        output = directory / f"{video.bvid}.mp4"
+        output.write_bytes(b"video fixture")
+        return output
+
+    monkeypatch.setattr(video_parser, "_download_bili_video", download)
+    return SimpleNamespace(user_id=123), video_parser._BiliVideo("BV1U8tz6AE1o")
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("error", [
+    pytest.param(NetworkError("WebSocket call api send_msg timeout"), id="onebot-timeout"),
+    pytest.param(ActionFailed(retcode=1200, wording="EventChecker Failed"), id="napcat-ack-error"),
+    pytest.param(ActionFailed(retcode=1200, message="发送消息超时"), id="protocol-timeout"),
+])
+def test_video_without_ack_does_not_report_failure_or_resend(
+    monkeypatch, tmp_path, bili_send_setup, cached, error,
+):
+    event, video = bili_send_setup
+    cached_file = tmp_path / f"{video.bvid}.mp4"
+    if cached:
+        cached_file.write_bytes(b"video fixture")
+    send = AsyncMock(side_effect=error)
+    monkeypatch.setattr(video_parser.video_matcher, "send", send)
+    monkeypatch.setattr(video_parser, "_UNCONFIRMED_FILE_TTL", 0)
+    cleanup_tasks = []
+    monkeypatch.setattr(
+        video_parser, "spawn", lambda coro: cleanup_tasks.append(asyncio.create_task(coro)),
+    )
+
+    async def run():
+        await video_parser._send_video(event, video)
+        send.assert_awaited_once()
+        remaining = list(tmp_path.rglob("*.mp4"))
+        assert len(remaining) == 1
+        path = remaining[0]
+        assert path.read_bytes() == b"video fixture"
+        assert send.await_args.args == (MessageSegment.video(path.resolve().as_uri()),)
+        assert send.await_args.kwargs == {"_timeout": 120}
+
+        assert len(cleanup_tasks) == (0 if cached else 1)
+        await asyncio.gather(*cleanup_tasks)
+        assert list(tmp_path.iterdir()) == ([cached_file] if cached else [])
+
+    asyncio.run(run())
+
+
+def test_video_explicit_rejection_reports_send_failure(monkeypatch, tmp_path, bili_send_setup):
+    event, video = bili_send_setup
+    send = AsyncMock(side_effect=[ActionFailed(retcode=1200, message="视频格式不支持"), None])
+    monkeypatch.setattr(video_parser.video_matcher, "send", send)
+
+    asyncio.run(video_parser._send_video(event, video))
+
+    assert send.await_count == 2
+    assert send.await_args_list[0].args[0].type == "video"
+    assert "视频已下载，但发送失败" in send.await_args_list[1].args[0]
+    assert not list(tmp_path.iterdir())
+
+
+def test_confirmed_video_cleans_up_after_send(monkeypatch, tmp_path, bili_send_setup):
+    event, video = bili_send_setup
+
+    async def send(segment, **kwargs):
+        assert segment.type == "video"
+        assert len(list(tmp_path.rglob("*.mp4"))) == 1
+        return {"message_id": 100}
+
+    sender = AsyncMock(side_effect=send)
+    monkeypatch.setattr(video_parser.video_matcher, "send", sender)
+
+    asyncio.run(video_parser._send_video(event, video))
+
+    sender.assert_awaited_once()
+    assert not list(tmp_path.iterdir())
+
+
+def test_video_actual_download_error_reports_download_failure(monkeypatch, tmp_path, bili_send_setup):
+    event, video = bili_send_setup
+    send = AsyncMock()
+    monkeypatch.setattr(video_parser.video_matcher, "send", send)
+
+    def failed_download(video, directory):
+        (directory / "video.part").write_bytes(b"partial")
+        raise OSError("下载连接断开")
+
+    monkeypatch.setattr(video_parser, "_download_bili_video", failed_download)
+    asyncio.run(video_parser._send_video(event, video))
+
+    send.assert_awaited_once()
+    assert "视频下载失败" in send.await_args.args[0]
+    assert not list(tmp_path.iterdir())
 
 
 def test_bili_url_from_text_bare_bv():
@@ -134,10 +255,56 @@ def test_bili_url_from_card_rejects_lookalike():
     assert bili_url_from_json_card(_seg(raw)) is None
 
 
+def test_video_domain_matches_actual_host():
+    assert bili_url_from_text("https://example.org/youtube.com") is None
+    assert bili_url_from_text("https://youtube.com.example.org/watch") is None
+    assert bili_url_from_json_card(_seg('{"url":"https://example.org/b23.tv/short"}')) is None
+
+
+def test_xhs_does_not_use_cookie_after_off_site_redirect(monkeypatch):
+    monkeypatch.setattr(plugin_config, "xhs_cookie", "test-cookie")
+
+    async def resolve(url):
+        return "https://example.org/explore/0123456789abcdef"
+
+    async def reject_grab(*args):
+        pytest.fail("站外跳转落点不应被抓取")
+
+    monkeypatch.setattr(media_parser, "_resolve_xhs", resolve)
+    monkeypatch.setattr(media_parser, "_grab", reject_grab)
+    with pytest.raises(UnsafeURL):
+        asyncio.run(media_parser._handle_xhs(None, "https://xhslink.com/a"))
+
+
+def test_media_download_does_not_publish_partial_files(monkeypatch, tmp_path):
+    monkeypatch.setattr(media_parser, "VIDEO_DIR", tmp_path)
+    monkeypatch.setattr(media_parser, "_dl_limiter", SimpleNamespace(check=lambda _: True))
+    replies = []
+
+    async def partial_download(url, dest, **kwargs):
+        dest.write_bytes(b"partial")
+        raise PayloadTooLarge
+
+    async def send_reply(matcher, event, text, *args):
+        replies.append(text)
+
+    async def send_notice(*args):
+        pass
+
+    monkeypatch.setattr(media_parser, "download_public_file", partial_download)
+    monkeypatch.setattr(media_parser, "send_reply", send_reply)
+    monkeypatch.setattr(media_parser, "send_notice", send_notice)
+    asyncio.run(media_parser._deliver_video(
+        SimpleNamespace(user_id=1), "xhs", "test", "https://example.org/video.mp4", {},
+    ))
+    assert "超过" in replies[0]
+    assert not list(tmp_path.iterdir())
+
+
 def test_resolve_bvid_direct_bv():
     assert (
-        asyncio.run(_resolve_bvid("https://www.bilibili.com/video/BV1AbCdEfGhI?p=3"))
-        == "BV1AbCdEfGhI"
+        asyncio.run(_resolve_bili_video("https://www.bilibili.com/video/BV1AbCdEfGhI?p=3"))
+        == ("BV1AbCdEfGhI", 3)
     )
 
 
@@ -148,8 +315,8 @@ def test_resolve_bvid_av_converts(monkeypatch):
 
     monkeypatch.setattr("src.plugins.video_parser._aid_to_bvid", fake_aid)
     assert (
-        asyncio.run(_resolve_bvid("https://www.bilibili.com/video/av170001"))
-        == "BV1AbCdEfGhI"
+        asyncio.run(_resolve_bili_video("https://www.bilibili.com/video/av170001"))
+        == ("BV1AbCdEfGhI", None)
     )
 
 
@@ -278,9 +445,9 @@ def test_resolve_bvid_direct_bv_no_fetch(monkeypatch):
 
     monkeypatch.setattr(vp, "safe_fetch", _no_fetch)
     # 短链无 BV/av 字样 → 走 fetch 路径（被上面的桩拦下）→ 返回 None
-    assert asyncio.run(vp._resolve_bvid("https://b23.tv/x")) is None
-    got = asyncio.run(vp._resolve_bvid("https://www.bilibili.com/video/BV1GJ411x7h7/?p=1"))
-    assert got == "BV1GJ411x7h7"
+    assert asyncio.run(vp._resolve_bili_video("https://b23.tv/x")) is None
+    got = asyncio.run(vp._resolve_bili_video("https://www.bilibili.com/video/BV1GJ411x7h7/?p=1"))
+    assert got == ("BV1GJ411x7h7", 1)
 
 
 def test_resolve_bvid_short_link_skips_body(monkeypatch):
@@ -299,8 +466,8 @@ def test_resolve_bvid_short_link_skips_body(monkeypatch):
         return _Resp()
 
     monkeypatch.setattr(vp, "safe_fetch", fake_safe_fetch)
-    got = asyncio.run(vp._resolve_bvid("https://b23.tv/DVRAWwT?share_source=qq"))
-    assert got == "BV1UFnn6xE7A"
+    got = asyncio.run(vp._resolve_bili_video("https://b23.tv/DVRAWwT?share_source=qq"))
+    assert got == ("BV1UFnn6xE7A", 1)
     assert captured["read_body"] is False
 
 
@@ -322,8 +489,8 @@ def test_resolve_bvid_short_link_av_target(monkeypatch):
 
     monkeypatch.setattr(vp, "safe_fetch", fake_safe_fetch)
     monkeypatch.setattr(vp, "_aid_to_bvid", fake_aid_to_bvid)
-    got = asyncio.run(vp._resolve_bvid("https://b23.tv/abc123"))
-    assert got == "BV17x411w7KC"
+    got = asyncio.run(vp._resolve_bili_video("https://b23.tv/abc123"))
+    assert got == ("BV17x411w7KC", 1)
 
 
 # ── 动态链接解析（b23 跳到 /opus/<id>）────────────────────
@@ -482,8 +649,8 @@ def test_resolve_bvid_dynamic_with_video(monkeypatch):
 
     monkeypatch.setattr(vp, "safe_fetch", fake_safe_fetch)
     monkeypatch.setattr(vp, "_dynamic_lookup", fake_lookup)
-    got = asyncio.run(vp._resolve_bvid("https://b23.tv/WA4mdJJ?share_source=qq"))
-    assert got == "BV1yZ4u6BEDS"
+    got = asyncio.run(vp._resolve_bili_video("https://b23.tv/WA4mdJJ?share_source=qq"))
+    assert got == ("BV1yZ4u6BEDS", None)
 
 
 def test_resolve_bvid_dynamic_draw_raises(monkeypatch):
@@ -512,7 +679,7 @@ def test_resolve_bvid_dynamic_draw_raises(monkeypatch):
     monkeypatch.setattr(vp, "safe_fetch", fake_safe_fetch)
     monkeypatch.setattr(vp, "_dynamic_lookup", fake_lookup)
     with pytest.raises(NotAVideoLink, match="织部Kaka的图文动态，没有视频") as ei:
-        asyncio.run(vp._resolve_bvid("https://b23.tv/WA4mdJJ"))
+        asyncio.run(vp._resolve_bili_video("https://b23.tv/WA4mdJJ"))
     assert ei.value.content["images"] == ["https://i0.hdslb.com/bfs/a.jpg"]
 
 
@@ -533,7 +700,7 @@ def test_resolve_bvid_dynamic_lookup_fail(monkeypatch):
 
     monkeypatch.setattr(vp, "safe_fetch", fake_safe_fetch)
     monkeypatch.setattr(vp, "_dynamic_lookup", fake_lookup)
-    assert asyncio.run(vp._resolve_bvid("https://b23.tv/WA4mdJJ")) is None
+    assert asyncio.run(vp._resolve_bili_video("https://b23.tv/WA4mdJJ")) is None
 
 
 def test_resolve_bvid_t_bilibili_direct(monkeypatch):
@@ -551,8 +718,8 @@ def test_resolve_bvid_t_bilibili_direct(monkeypatch):
 
     monkeypatch.setattr(vp, "safe_fetch", _no_fetch)
     monkeypatch.setattr(vp, "_dynamic_bvid", fake_dynamic_bvid)
-    got = asyncio.run(vp._resolve_bvid("https://t.bilibili.com/1267183362902065160"))
-    assert got == "BV1yZ4u6BEDS"
+    got = asyncio.run(vp._resolve_bili_video("https://t.bilibili.com/1267183362902065160"))
+    assert got == ("BV1yZ4u6BEDS", None)
 
 
 def test_resolve_bvid_opus_direct_no_fetch(monkeypatch):
@@ -570,7 +737,7 @@ def test_resolve_bvid_opus_direct_no_fetch(monkeypatch):
     monkeypatch.setattr(vp, "safe_fetch", _no_fetch)
     monkeypatch.setattr(vp, "_dynamic_bvid", fake_dynamic_bvid)
     assert (
-        asyncio.run(vp._resolve_bvid("https://www.bilibili.com/opus/1267183362902065160"))
+        asyncio.run(vp._resolve_bili_video("https://www.bilibili.com/opus/1267183362902065160"))
         is None
     )
 
@@ -603,5 +770,5 @@ def test_resolve_bvid_non_video_labels(monkeypatch):
     for final_url, label in cases:
         monkeypatch.setattr(vp, "safe_fetch", _make_fetch(final_url))
         with pytest.raises(NotAVideoLink, match=label) as ei:
-            asyncio.run(vp._resolve_bvid("https://b23.tv/abc123"))
+            asyncio.run(vp._resolve_bili_video("https://b23.tv/abc123"))
         assert ei.value.content is None

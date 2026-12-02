@@ -28,7 +28,8 @@ require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
 
 from src.shared.config import plugin_config
-from src.shared.storage import get_setting, group_plugin_enabled_id, set_setting
+from src.shared.daily_delivery import DailyDelivery, push_targets
+from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
     clip,
     group_plugin_allowed,
@@ -40,6 +41,7 @@ from src.shared.utils import (
 )
 
 logger = logging.getLogger("hndaily")
+_delivery = DailyDelivery("hndaily")
 
 CN_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -146,89 +148,73 @@ async def _send_report(bot, event: MessageEvent, texts: list[str]) -> None:
         )
 
 
-async def _push_daily(force: bool = False) -> tuple[int, str]:
-    """推送核心，返回 (成功数, 描述)；提前退出（已推过/无目标）成功数为 -1。"""
+async def _push_daily(force: bool = False) -> tuple[int, int, str]:
+    """返回 (本次送达数, 待重试数, 描述)。无待处理目标时送达数为 -1。"""
     group_targets = [
         g
         for g in (plugin_config.hndaily_groups or plugin_config.group_whitelist)
         if group_plugin_enabled_id(g, "hndaily")
     ]
-    user_targets = plugin_config.hndaily_users
-    if not group_targets and not user_targets:
-        return -1, "没有推送目标：请配置 hndaily_groups/hndaily_users 或 group_whitelist"
-    latest = build_latest()
-    if latest is None:
-        return 0, "HN 日报读不到（文件缺失或格式不对），稍后再试"
-    date, texts = latest
-    # 定时推送只认今天的报告：hn-daily 还没跑完就等着，别把昨天的推出去
-    if not force and date != _today_cn():
-        return 0, f"HN 日报还不是今天的（最新 {date}），等 hn-daily 跑完再推"
-    if not force and get_setting("hndaily:last_push") == date:
-        return -1, "今天的 HN 日报已经推送过了"
-    try:
-        bot = get_bot()
-    except Exception:
-        return 0, "没有已连接的 QQ，推送失败"
-    nodes = _forward_nodes(bot.self_id, texts)
-    fallback = clip("\n\n".join(texts), plugin_config.reply_max_chars)
-    ok = 0
-    total = len(group_targets) + len(user_targets)
-    for gid in group_targets:
+    targets = push_targets(group_targets, plugin_config.hndaily_users)
+    if not targets:
+        return -1, 0, "没有推送目标：请配置 hndaily_groups/hndaily_users 或 group_whitelist"
+    async with _delivery.lock:
+        latest = build_latest()
+        if latest is None:
+            return 0, len(targets), "HN 日报读不到（文件缺失或格式不对），稍后再试"
+        date, texts = latest
+        # 定时推送只认今天的报告，生成延迟时等待下次重试。
+        if not force and date != _today_cn():
+            return 0, len(targets), f"HN 日报还不是今天的（最新 {date}），等 hn-daily 跑完再推"
+        pending = _delivery.pending(date, targets, force=force)
+        if not pending:
+            return -1, 0, "今天的 HN 日报已经推送过了"
         try:
-            await bot.call_api(
-                "send_group_forward_msg", group_id=gid, messages=nodes
-            )
-            ok += 1
+            bot = get_bot()
         except Exception:
-            logger.exception("HN 日报转发推送到群 %s 失败，回落纯文本", gid)
+            return 0, len(pending), "没有已连接的 QQ，推送失败"
+        nodes = _forward_nodes(bot.self_id, texts)
+        fallback = clip("\n\n".join(texts), plugin_config.reply_max_chars)
+        ok = 0
+        for target in pending:
+            field, identifier = target
+            channel = "group" if field == "group_id" else "private"
             try:
-                await bot.call_api("send_group_msg", group_id=gid, message=fallback)
-                ok += 1
+                await bot.call_api(f"send_{channel}_forward_msg", messages=nodes, **{field: identifier})
             except Exception:
-                logger.exception("HN 日报推送到群 %s 失败", gid)
-        await asyncio.sleep(1)
-    for uid in user_targets:
-        try:
-            await bot.call_api(
-                "send_private_forward_msg", user_id=uid, messages=nodes
-            )
+                logger.exception("HN 日报转发推送失败，回落纯文本：%s=%s", field, identifier)
+                try:
+                    await bot.call_api(f"send_{channel}_msg", message=fallback, **{field: identifier})
+                except Exception:
+                    logger.exception("HN 日报推送失败：%s=%s", field, identifier)
+                    await asyncio.sleep(1)
+                    continue
+            _delivery.complete(date, target)
             ok += 1
-        except Exception:
-            logger.exception("HN 日报转发推送给 QQ %s 失败，回落纯文本", uid)
-            try:
-                await bot.call_api("send_private_msg", user_id=uid, message=fallback)
-                ok += 1
-            except Exception:
-                logger.exception("HN 日报推送给 QQ %s 失败", uid)
-        await asyncio.sleep(1)
-    if ok:
-        # 一个目标都没发出去就不记标记，稍后还能 /hndaily push 重试
-        set_setting("hndaily:last_push", date)
-    return ok, f"已推送到 {ok}/{total} 个目标"
+            await asyncio.sleep(1)
+        return ok, len(pending) - ok, f"已推送到 {ok}/{len(pending)} 个目标"
 
 
 async def push_daily(force: bool = False) -> str:
-    return (await _push_daily(force))[1]
+    return (await _push_daily(force))[2]
 
 
-# 定时推送全军覆没时（生成晚点/bot 掉线）的自动重试：每 30 分钟一次，最多 3 次。
-# 推送时间本就该配在生成时间之后，到点还没报多半是 hn-daily 挂了——
-# 多等无济于事（这边 /hndaily 影响不了那边生成），超时放弃，修好后手动补推
+# 定时推送失败时每 30 分钟补发未送达目标，最多 3 次。
 PUSH_RETRIES = 3
 RETRY_DELAY_MIN = 30
 
 
 async def _auto_push(retries: int = 0) -> None:
-    ok, msg = await _push_daily()
+    _, failed, msg = await _push_daily()
     logger.info("HN 日报推送：%s", msg)
-    if ok == 0 and retries < PUSH_RETRIES:
-        run_at = dt.datetime.now() + dt.timedelta(minutes=RETRY_DELAY_MIN)
+    if failed and retries < PUSH_RETRIES:
+        run_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=RETRY_DELAY_MIN)
         scheduler.add_job(
             _auto_push, "date", run_date=run_at, args=[retries + 1],
             id="hndaily_retry", replace_existing=True,
         )
-        logger.info("全部失败，%s 自动重试（第 %d/%d 次）",
-                    run_at.strftime("%H:%M"), retries + 1, PUSH_RETRIES)
+        logger.info("%d 个目标待补发，%d 分钟后重试（第 %d/%d 次）",
+                    failed, RETRY_DELAY_MIN, retries + 1, PUSH_RETRIES)
 
 
 def _register_job() -> None:

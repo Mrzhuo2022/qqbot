@@ -23,12 +23,9 @@ from nonebot_plugin_apscheduler import scheduler
 
 from src.shared import group_context, history, llm
 from src.shared.config import plugin_config
+from src.shared.daily_delivery import DailyDelivery, push_targets
 from src.shared.rate_limit import RateLimiter
-from src.shared.storage import (
-    get_setting,
-    group_plugin_enabled_id,
-    set_setting,
-)
+from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
     clip,
     group_plugin_allowed,
@@ -40,6 +37,7 @@ from src.shared.utils import (
 )
 
 logger = logging.getLogger("group_digest")
+_delivery = DailyDelivery("digest")
 
 _limiter = RateLimiter(plugin_config.digest_rate_per_min, 60)
 
@@ -74,17 +72,17 @@ def _today_start_ts() -> int:
 
 async def _collect_today(bot: Bot, group_id: int) -> list[str] | None:
     """今天的群消息（旧→新）；QQ 侧拉取失败返回 None（调用方可回退缓冲）。"""
+    since_ts = _today_start_ts()
     lines = await history.fetch_group_lines(
         bot,
         group_id,
         bot.self_id,
         plugin_config.digest_max_messages,
-        since_ts=_today_start_ts(),
+        since_ts=since_ts,
     )
     if lines is not None:
         return lines
-    # 缓冲行没有时间戳，可能混入昨天的消息——只在拉取失败时兜底
-    return group_context.recent(group_id, plugin_config.digest_max_messages)
+    return group_context.recent(group_id, plugin_config.digest_max_messages, since_ts=since_ts)
 
 
 async def build_digest(bot: Bot, group_id: int) -> tuple[str | None, str]:
@@ -109,40 +107,49 @@ async def _push_digest(force: bool = False) -> tuple[int, int, str]:
     素材不够的安静群算正常跳过不算失败；生成/发送失败才计入失败数，
     供定时任务的自动重试判断。
     """
-    if not force and get_setting("digest:last_push") == _today():
-        return -1, 0, "今天已经推过了"
-    targets = [
+    targets = push_targets(
         g
         for g in (plugin_config.digest_groups or plugin_config.group_whitelist)
         if group_plugin_enabled_id(g, "group_digest")
-    ]
+    )
     if not targets:
         return -1, 0, "没有推送目标：请配置 digest_groups 或 group_whitelist"
-    try:
-        bot = get_bot()
-    except Exception:
-        return 0, len(targets), "没有已连接的 QQ，推送失败"
-    ok = quiet = failed = 0
-    for gid in targets:
-        digest, why = await build_digest(bot, gid)
-        if digest is None:
-            if why == "quiet":
-                quiet += 1
-            else:
-                failed += 1
-            logger.info("群 %s 跳过晚报：%s", gid, why)
-            continue
+    async with _delivery.lock:
+        date = _today()
+        pending = _delivery.pending(date, targets, force=force)
+        if not pending:
+            return -1, 0, "今天已经推过或跳过素材不足的群"
         try:
-            await bot.call_api("send_group_msg", group_id=gid, message=digest)
-            ok += 1
+            bot = get_bot()
         except Exception:
-            failed += 1
-            logger.exception("晚报推送到群 %s 失败", gid)
-        await asyncio.sleep(1)
-    # 一个群都没发出去就不记标记，稍后还能 /digest push 重试
-    if ok:
-        set_setting("digest:last_push", _today())
-    summary = f"晚报已推送到 {ok}/{len(targets)} 个群"
+            return 0, len(pending), "没有已连接的 QQ，推送失败"
+        ok = quiet = failed = 0
+        for target in pending:
+            _, gid = target
+            try:
+                digest, why = await build_digest(bot, gid)
+            except Exception:
+                failed += 1
+                logger.exception("群 %s 晚报生成失败", gid)
+                continue
+            if digest is None:
+                if why == "quiet":
+                    _delivery.complete(date, target)
+                    quiet += 1
+                else:
+                    failed += 1
+                logger.info("群 %s 跳过晚报：%s", gid, why)
+                continue
+            try:
+                await bot.call_api("send_group_msg", group_id=gid, message=digest)
+            except Exception:
+                failed += 1
+                logger.exception("晚报推送到群 %s 失败", gid)
+            else:
+                _delivery.complete(date, target)
+                ok += 1
+            await asyncio.sleep(1)
+    summary = f"晚报已推送到 {ok}/{len(pending)} 个群"
     if quiet:
         summary += f"，{quiet} 个群今天素材不够"
     if failed:
@@ -154,22 +161,22 @@ async def push_digest(force: bool = False) -> str:
     return (await _push_digest(force))[2]
 
 
-# 定时推送一个群都没送达且有群失败时（LLM 挂了/bot 掉线）的自动重试
+# 定时推送失败时每 30 分钟补发未送达群，最多 3 次
 PUSH_RETRIES = 3
 RETRY_DELAY_MIN = 30
 
 
 async def _auto_digest(retries: int = 0) -> None:
-    ok, failed, msg = await _push_digest()
+    _, failed, msg = await _push_digest()
     logger.info("定时群聊晚报：%s", msg)
-    if ok == 0 and failed > 0 and retries < PUSH_RETRIES:
-        run_at = dt.datetime.now() + dt.timedelta(minutes=RETRY_DELAY_MIN)
+    if failed and retries < PUSH_RETRIES:
+        run_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=RETRY_DELAY_MIN)
         scheduler.add_job(
             _auto_digest, "date", run_date=run_at, args=[retries + 1],
             id="group_digest_retry", replace_existing=True,
         )
-        logger.info("全部失败，%s 自动重试（第 %d/%d 次）",
-                    run_at.strftime("%H:%M"), retries + 1, PUSH_RETRIES)
+        logger.info("%d 个群待补发，%d 分钟后重试（第 %d/%d 次）",
+                    failed, RETRY_DELAY_MIN, retries + 1, PUSH_RETRIES)
 
 
 def _register_job() -> None:

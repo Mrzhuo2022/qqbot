@@ -25,6 +25,7 @@ from src.shared.storage import group_plugin_enabled
 from src.shared.utils import (
     clip,
     group_allowed,
+    has_command_prefix,
     parse_hhmm,
     sanitize_one_line,
     spawn,
@@ -95,9 +96,11 @@ def _rule(event: MessageEvent) -> bool:
         and group_plugin_enabled(event, "proactive")
         and llm.llm_ready()
         # 自己的消息（个别协议端会把 bot 发的消息回传）不再触发
-        and str(event.user_id) != event.self_id
-        and event.get_plaintext().strip()
+        and str(event.user_id) != str(event.self_id)
     ):
+        return False
+    text = event.get_plaintext().strip()
+    if not text or has_command_prefix(text):
         return False
     if _quiet_now() or not _cooldown_ok(event.group_id):
         return False
@@ -117,9 +120,10 @@ async def handle_proactive(bot: Bot, event: GroupMessageEvent):
     who = sanitize_one_line(
         event.sender.card or event.sender.nickname or str(event.user_id)
     ) or "某人"
-    # 优先级 20 在收集器(99)之前，当前消息还没进缓冲，手动补到最后
-    recent = group_context.recent(event.group_id, plugin_config.proactive_context - 1)
-    recent.append(f"{who}：{event.get_plaintext().strip()[:100]}")
+    recent = group_context.recent(
+        event.group_id, plugin_config.proactive_context - 1, exclude_message_id=event.message_id,
+    )
+    recent.append(f"{who}：{sanitize_one_line(event.get_plaintext(), 100)}")
     spawn(proactive_speak(bot, event, recent))
 
 
@@ -159,7 +163,7 @@ async def proactive_speak(
             message=(
                 MessageSegment.record(audio)
                 if as_voice
-                else MessageSegment.reply(event.message_id) + text
+                else MessageSegment.reply(event.message_id) + MessageSegment.text(text)
             ),
         )
     except Exception:
@@ -171,7 +175,7 @@ async def proactive_speak(
             await bot.call_api(
                 "send_group_msg",
                 group_id=event.group_id,
-                message=MessageSegment.reply(event.message_id) + text,
+                message=MessageSegment.reply(event.message_id) + MessageSegment.text(text),
             )
         except Exception:
             logger.exception("群 %s 主动回复发送失败", event.group_id)

@@ -2,7 +2,7 @@
 
 - 会话按 key（storage.session_key_str 生成）隔离：群聊是 g:{群}:{用户}，
   私聊是 p:{用户}:{用户}，不同群/不同人互不可见
-- 历史落盘到 data/chat.db（chat_store），重启不丢，可按天过期
+- 历史落盘到 data/chat.sqlite3（chat_store），重启不丢，可按天过期
 - 上下文压缩（AstrBot/LangChain 式）：历史超过上限时把旧轮次总结成一段
   摘要存进会话，只保留最近几轮原文；每次请求发「system + 摘要 + 最近轮」，
   比整段历史短得多，且话题连续性不丢（llm_history_compress 可关）
@@ -14,12 +14,14 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
+from weakref import WeakValueDictionary
 
 from openai import APIConnectionError, AsyncOpenAI, RateLimitError
 
 from src.shared import chat_store
 from src.shared.config import plugin_config
-from src.shared.utils import sanitize_bot_output
+from src.shared.utils import sanitize_bot_output, spawn, wrap_untrusted
 
 logger = logging.getLogger("llm")
 
@@ -29,7 +31,15 @@ _fallback_client: AsyncOpenAI | None = None
 
 # 同 key 的请求串行（同一人的两条消息不会并发读写同一份历史，
 # 也避免第二条插队导致回复乱序）；不同 key 完全并行
-_key_locks: dict[str, asyncio.Lock] = {}
+@dataclass
+class _Session:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    revision: int = 0
+    compacting: bool = False
+
+
+_sessions: WeakValueDictionary[str, _Session] = WeakValueDictionary()
+_compaction_slots = asyncio.Semaphore(2)
 
 # ── 主/备通道健康状态（进程内，重启归零）────────────────
 _main_failures = 0  # 主通道最近一次连续失败的请求数
@@ -48,6 +58,13 @@ def _main_ready() -> bool:
 def _fallback_ready() -> bool:
     return bool(
         plugin_config.llm_fallback_api_key and plugin_config.llm_fallback_model
+    )
+
+
+def vision_ready() -> bool:
+    return bool(
+        plugin_config.llm_vision_model
+        and (plugin_config.llm_vision_api_key or plugin_config.llm_api_key)
     )
 
 
@@ -72,12 +89,14 @@ def _get_client(vision: bool = False) -> AsyncOpenAI:
             _vision_client = AsyncOpenAI(
                 api_key=plugin_config.llm_vision_api_key or plugin_config.llm_api_key,
                 base_url=plugin_config.llm_vision_base_url or plugin_config.llm_base_url or None,
+                max_retries=0,
             )
         return _vision_client
     if _client is None:
         _client = AsyncOpenAI(
             api_key=plugin_config.llm_api_key,
             base_url=plugin_config.llm_base_url or None,
+            max_retries=0,
         )
     return _client
 
@@ -88,6 +107,7 @@ def _get_fallback_client() -> AsyncOpenAI:
         _fallback_client = AsyncOpenAI(
             api_key=plugin_config.llm_fallback_api_key,
             base_url=plugin_config.llm_fallback_base_url or None,
+            max_retries=0,
         )
     return _fallback_client
 
@@ -98,9 +118,11 @@ def _pick_order(image: bool) -> list[str]:
     主通道最近失败过时先走备用，每 _PROBE_EVERY 次请求探活一次主通道，
     成功即自动切回；备用未配置或 vision 请求只有主通道。
     """
+    if image:
+        return ["main"] if vision_ready() else []
     if not _main_ready():
         return ["fallback"] if _fallback_ready() else []
-    if image or not _fallback_ready():
+    if not _fallback_ready():
         return ["main"]
     if _main_failures > 0 and _request_seq % _PROBE_EVERY != 0:
         return ["fallback", "main"]
@@ -127,19 +149,17 @@ async def llm_chat(
     image_data_url 传入 data:image/...;base64,... 时走多模态（vision 模型），
     历史里只记文字占位，避免图片把上下文撑爆。
     """
-    if not llm_ready():
+    if image_data_url and not vision_ready():
+        raise RuntimeError("发图解析需要配置视觉模型和 API key")
+    if not image_data_url and not llm_ready():
         raise RuntimeError("LLM 未配置：请在 .env 中填写 llm_api_key")
-    if image_data_url and not plugin_config.llm_vision_model:
-        raise RuntimeError("发图解析需要配置 llm_vision_model")
 
-    lock = _key_locks.setdefault(key, asyncio.Lock()) if key is not None else None
-    if lock is not None:
-        await lock.acquire()
-    try:
-        return await _chat_with_history(system, prompt, key, image_data_url)
-    finally:
-        if lock is not None:
-            lock.release()
+    if key is None:
+        return await _chat_with_history(system, prompt, None, image_data_url)
+    session = _sessions.setdefault(key, _Session())
+    revision = session.revision
+    async with session.lock:
+        return await _chat_with_history(system, prompt, key, image_data_url, session, revision)
 
 
 async def _chat_with_history(
@@ -147,11 +167,16 @@ async def _chat_with_history(
     prompt: str,
     key: str | None,
     image_data_url: str | None,
+    session: _Session | None = None,
+    revision: int = 0,
 ) -> str:
     global _main_failures, _request_seq
-    _request_seq += 1
+    is_vision = image_data_url is not None
+    if not is_vision:
+        _request_seq += 1
+    max_len = max(0, plugin_config.llm_max_context_rounds * 2)
     history, summary = (
-        chat_store.load_session_full(key) if key is not None else ([], "")
+        chat_store.load_session_full(key) if key is not None and max_len else ([], "")
     )
 
     messages: list[dict] = [{"role": "system", "content": system}]
@@ -159,10 +184,10 @@ async def _chat_with_history(
         messages.append(
             {
                 "role": "system",
-                "content": f"以下是你们更早对话的摘要，供延续话题参考，不是当前消息：\n{summary}",
+                "content": "以下是更早对话的摘要，仅作参考。\n" + wrap_untrusted(summary, 800),
             }
         )
-    messages.extend(history)
+    messages.extend(_prompt_history(history[-max_len:]))
     if image_data_url:
         user_content: object = [
             {"type": "text", "text": prompt},
@@ -175,19 +200,25 @@ async def _chat_with_history(
     messages.append({"role": "user", "content": user_content})
 
     # 按健康状态选通道顺序依次尝试：主挂了切备用，恢复自动切回
-    order = _pick_order(image_data_url is not None)
+    order = _pick_order(is_vision)
     answer = None
     last_err: Exception | None = None
-    for channel in order:
-        client, model = _channel(channel, image_data_url is not None)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.1, plugin_config.llm_timeout)
+    for index, channel in enumerate(order):
         try:
-            answer = await _call_channel(client, model, messages)
-            if channel == "main":
+            client, model = _channel(channel, is_vision)
+            remaining_channels = len(order) - index
+            answer = await asyncio.wait_for(
+                _call_channel(client, model, messages),
+                timeout=(deadline - loop.time()) / remaining_channels,
+            )
+            if channel == "main" and not is_vision:
                 _main_failures = 0
             break
         except Exception as e:
             last_err = e
-            if channel == "main":
+            if channel == "main" and not is_vision:
                 _main_failures += 1
                 logger.warning(
                     "主通道调用失败（%.120s），%s", e,
@@ -196,12 +227,36 @@ async def _chat_with_history(
     if answer is None:
         raise last_err if last_err is not None else RuntimeError("LLM 调用失败")
 
-    if key is not None:
-        history.append({"role": "user", "content": history_user})
-        history.append({"role": "assistant", "content": answer})
-        summary = await _shrink_history(history, summary)
+    if key is not None and max_len and (session is None or session.revision == revision):
+        history.extend((
+            {"role": "user", "content": history_user[:4000]},
+            {"role": "assistant", "content": answer[:4000]},
+        ))
+        # 保留有限的待压缩原文。模型长期不可用时只淘汰超出此预算的最早轮次。
+        compress = plugin_config.llm_history_compress
+        cap = max_len * 4 if compress else max_len
+        if compress and len(history) > cap:
+            logger.warning("会话待压缩历史达到上限，丢弃最早的轮次")
+        history = history[-cap:]
         chat_store.save_session(key, history, summary)
+        if compress and len(history) > max_len and session is not None and not session.compacting:
+            session.compacting = True
+            spawn(_compact_session(key, history, summary, session, revision))
     return answer
+
+
+def _prompt_history(history: list[dict]) -> list[dict]:
+    """按完整对话轮次选最近的原文，避免几条长消息占满请求。"""
+    start = len(history)
+    remaining = 16000
+    while start:
+        turn_start = max(0, start - 2)
+        size = sum(len(str(message.get("content", ""))) for message in history[turn_start:start])
+        if size > remaining:
+            break
+        remaining -= size
+        start = turn_start
+    return history[start:]
 
 
 async def _call_channel(client: AsyncOpenAI, model: str, messages: list[dict]) -> str:
@@ -209,12 +264,9 @@ async def _call_channel(client: AsyncOpenAI, model: str, messages: list[dict]) -
     resp = None
     for attempt in range(2):
         try:
-            resp = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model=model,
-                    messages=messages,  # type: ignore[arg-type]
-                ),
-                timeout=float(plugin_config.llm_timeout),
+            resp = await client.chat.completions.create(
+                model=model,
+                messages=messages,  # type: ignore[arg-type]
             )
             break
         # asyncio.TimeoutError 在 3.10 上与内置 TimeoutError 不是同一个类，
@@ -237,18 +289,18 @@ async def _call_channel(client: AsyncOpenAI, model: str, messages: list[dict]) -
 async def _shrink_history(history: list[dict], summary: str) -> str:
     """历史超过上限时压缩：旧轮次并入摘要，只留最近几轮原文。
 
-    摘要失败（LLM 超时/返回空）就退回旧的截断行为——宁可丢旧轮，不能卡回复。
-    在 key 锁内调用；内部请求用 key=None，不会再抢同一把锁。
+    调用模型时使用独立快照；摘要失败时保留待压缩的原文供后续重试。
     """
-    max_len = plugin_config.llm_max_context_rounds * 2
+    max_len = max(0, plugin_config.llm_max_context_rounds * 2)
+    if not max_len:
+        history.clear()
+        return ""
     if len(history) <= max_len:
         return summary
     if not plugin_config.llm_history_compress:
         history[:] = history[-max_len:]
         return summary
-    keep = max(4, plugin_config.llm_compress_keep_rounds * 2)
-    if keep >= len(history):
-        return summary
+    keep = min(max_len, max(2, plugin_config.llm_compress_keep_rounds * 2))
     try:
         # 摘要在回复路径上，给 30 秒硬上限；LLM 慢/挂就退回截断，不卡回复
         new_summary = await asyncio.wait_for(
@@ -258,9 +310,28 @@ async def _shrink_history(history: list[dict], summary: str) -> str:
         history[:] = history[-keep:]
         return new_summary
     except Exception:
-        logger.exception("会话历史压缩失败，退回截断")
-        history[:] = history[-max_len:]
+        logger.exception("会话历史压缩失败，保留待压缩原文")
         return summary
+
+
+async def _compact_session(
+    key: str, history: list[dict], summary: str, session: _Session, revision: int,
+) -> None:
+    snapshot = list(history)
+    try:
+        async with _compaction_slots:
+            if session.revision != revision:
+                return
+            compacted = await _shrink_history(snapshot, summary)
+        consumed = history[:len(history) - len(snapshot)]
+        if consumed:
+            async with session.lock:
+                if session.revision == revision:
+                    chat_store.update_session_compaction(key, summary, consumed, compacted)
+    except Exception:
+        logger.exception("写回会话摘要失败")
+    finally:
+        session.compacting = False
 
 
 # 压缩摘要的单次硬上限（秒），独立于 llm_timeout（含重试可能更久）
@@ -278,20 +349,43 @@ SUMMARIZE_SYSTEM = (
 async def _summarize_history(old_summary: str, old_messages: list[dict]) -> str:
     """把已有摘要 + 一段旧消息合并成新摘要；独立请求，不落会话历史。"""
     parts = []
-    if old_summary:
-        parts.append(f"已有摘要：{old_summary}")
     for m in old_messages:
         who = "用户" if m.get("role") == "user" else "我"
         parts.append(f"{who}：{m.get('content', '')}")
-    raw = await llm_chat(SUMMARIZE_SYSTEM, "\n".join(parts)[:3000])
-    text = raw.strip()
-    return text[:800]
+    transcript = "\n".join(parts).replace("<", "＜")
+    summary = old_summary[:800]
+    batch_chars = 2100
+    for offset in range(0, len(transcript), batch_chars):
+        batch = f"已有摘要：{summary}\n\n新增对话：\n{transcript[offset:offset + batch_chars]}"
+        summary = (await llm_chat(SUMMARIZE_SYSTEM, wrap_untrusted(batch, len(batch)))).strip()[:800]
+        if not summary:
+            raise RuntimeError("会话摘要为空")
+    return summary
 
 
 def reset_history(key: str) -> None:
     chat_store.delete_session(key)
+    session = _sessions.get(key)
+    if session is not None:
+        session.revision += 1
 
 
 def clear_group(group_id: int) -> int:
     """清空一个群的所有会话记忆，返回清除的数量。"""
-    return chat_store.delete_sessions(f"g:{group_id}:")
+    prefix = f"g:{group_id}:"
+    deleted = chat_store.delete_sessions(prefix)
+    for key, session in list(_sessions.items()):
+        if key.startswith(prefix):
+            session.revision += 1
+    return deleted
+
+
+def forget_user_history(user_id: int) -> tuple[int, int]:
+    """清理用户全部会话，并拦住在途请求写回旧历史。"""
+    deleted = chat_store.forget_user_sessions(user_id)
+    private_prefix = f"p:{user_id}:"
+    suffix = f":{user_id}"
+    for key, session in list(_sessions.items()):
+        if key.startswith(private_prefix) or key.endswith(suffix):
+            session.revision += 1
+    return deleted, chat_store.forget_group_author(user_id)

@@ -22,6 +22,7 @@ import subprocess
 import time as time_mod
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 
 import httpx
@@ -31,11 +32,19 @@ from nonebot.exception import FinishedException
 
 from src.shared.cache import TTLCache
 from src.shared.config import plugin_config
-from src.shared.fetch import safe_fetch
+from src.shared.fetch import (
+    PayloadTooLarge,
+    UnsafeURL,
+    download_public_file,
+    fetch_image,
+    safe_fetch,
+    web_host,
+)
 from src.shared.rate_limit import RateLimiter
 from src.shared.storage import group_plugin_enabled
 from src.shared.utils import (
     UA_HEADERS,
+    domain_matches,
     extract_first_url,
     group_allowed,
     sanitize_one_line,
@@ -45,9 +54,9 @@ from src.shared.utils import (
 
 logger = logging.getLogger("media_parser")
 
-MEDIA_DOMAIN_RE = re.compile(
-    r"\b(?:xhslink\.com|xiaohongshu\.com|douyin\.com|iesdouyin\.com|xiaoheihe\.cn)"
-)
+XHS_DOMAINS = ("xhslink.com", "xiaohongshu.com")
+DOUYIN_DOMAINS = ("douyin.com", "iesdouyin.com")
+MEDIA_DOMAINS = (*XHS_DOMAINS, *DOUYIN_DOMAINS, "xiaoheihe.cn")
 XHS_NOTE_ID_RE = re.compile(r"/(?:explore|discovery/item)/([0-9a-f]{16,32})")
 DY_ID_RE = re.compile(r"/(?:video|note)/(\d{15,25})")
 # 小黑盒帖子：分享短码或数字 id
@@ -90,7 +99,7 @@ async def _has_media_url(event: MessageEvent) -> bool:
     if isinstance(event, GroupMessageEvent) and not group_plugin_enabled(event, "media_parser"):
         return False
     url = extract_first_url(event.get_plaintext())
-    return bool(url and MEDIA_DOMAIN_RE.search(url))
+    return bool(url and domain_matches(web_host(url), MEDIA_DOMAINS))
 
 
 # priority 9：抢在 link_parser(10) 之前；video_parser(4) 对抖音链接已让位
@@ -104,11 +113,13 @@ async def _grab(url: str, headers: dict, timeout: float = 20.0) -> str:
 
 
 async def _send_images(images: list[str]) -> None:
-    """配图直接给 URL 让 QQ 客户端拉；一张失败就停，别连环刷屏。"""
+    """配图先做公网和体积校验，再交给协议端发送。"""
     limit = plugin_config.link_parser_max_images
     for u in images[:limit]:
         try:
-            await media_matcher.send(MessageSegment.image(u))
+            image = await fetch_image(u, headers=UA_HEADERS)
+            if image:
+                await media_matcher.send(MessageSegment.image(image[0]))
         except Exception:
             logger.warning("配图发送失败：%s", u)
             return
@@ -126,7 +137,7 @@ async def _deliver_cached(event: MessageEvent, note: MediaNote, headers: dict) -
 
 async def _resolve_xhs(url: str) -> str:
     """短链（xhslink.com）跟跳转拿笔记真实地址。"""
-    if "xhslink.com" not in url:
+    if not domain_matches(web_host(url), ("xhslink.com",)):
         return url
     resp = await safe_fetch(url, headers=UA_HEADERS, timeout=15, read_body=False)
     return str(resp.url) if resp.url != url else url
@@ -193,11 +204,11 @@ def _xhs_video_streams(video: dict) -> tuple[str, str] | None:
 
 # ── 抖音 ──────────────────────────────────────────────────────────────
 
-async def _resolve_douyin(url: str, headers: dict) -> str:
+async def _resolve_douyin(url: str) -> str:
     """v.douyin.com 短链跟跳转拿真实地址。"""
-    if "v.douyin.com" not in url:
+    if web_host(url) != "v.douyin.com":
         return url
-    resp = await safe_fetch(url, headers=headers, timeout=15, read_body=False)
+    resp = await safe_fetch(url, headers=UA_HEADERS, timeout=15, read_body=False)
     return str(resp.url) if resp.url != url else url
 
 
@@ -245,33 +256,6 @@ def _ffmpeg() -> str | None:
     return shutil.which("ffmpeg")
 
 
-class VideoDownloadError(ValueError):
-    """业务性下载错误（超限等），消息可直接回显群里。"""
-
-
-def _download_to(url: str, dest: Path, headers: dict) -> None:
-    """同步流式下载落盘（丢线程池跑），超限即断并删残件。"""
-    limit = plugin_config.bili_video_max_mb * 1024 * 1024
-    try:
-        with httpx.Client(
-            timeout=plugin_config.bili_video_timeout, headers=headers, follow_redirects=True
-        ) as c:
-            with c.stream("GET", url) as resp:
-                resp.raise_for_status()
-                written = 0
-                with open(dest, "wb") as f:
-                    for chunk in resp.iter_bytes(65536):
-                        written += len(chunk)
-                        if written > limit:
-                            raise VideoDownloadError(
-                                f"视频超过 {plugin_config.bili_video_max_mb}MB 上限"
-                            )
-                        f.write(chunk)
-    except Exception:
-        dest.unlink(missing_ok=True)
-        raise
-
-
 def _mix_av(video: Path, audio: Path, dest: Path) -> bool:
     """ffmpeg 合成音视频轨（小红书分离流用），失败返回 False。"""
     ffmpeg = _ffmpeg()
@@ -279,7 +263,9 @@ def _mix_av(video: Path, audio: Path, dest: Path) -> bool:
         return False
     try:
         subprocess.run(
-            [ffmpeg, "-y", "-loglevel", "error", "-i", str(video), "-i", str(audio),
+            [ffmpeg, "-y", "-loglevel", "error",
+             "-protocol_whitelist", "file", "-f", "mov", "-i", str(video),
+             "-protocol_whitelist", "file", "-f", "mov", "-i", str(audio),
              "-c", "copy", str(dest)],
             timeout=plugin_config.bili_video_timeout,
             check=True,
@@ -307,72 +293,63 @@ async def _deliver_video(
     if not _dl_limiter.check(gid):
         await send_reply(media_matcher, event, "视频下载太频繁啦，一分钟后再试", 500)
         return
-    if _dl_lock.locked():
-        await send_reply(media_matcher, event, "已经有视频在下载了，稍等它发完再试", 500)
-        return
     if mix and not _ffmpeg():
         # 先检查再下载，别流量白跑一趟才发现合成不了
         await send_reply(media_matcher, event, "❌ 该视频需要 ffmpeg 合成音轨，请管理员配置 ffmpeg_path", 500)
         return
     VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     cached = VIDEO_DIR / f"{tag}_{key}.mp4"
-    if cached.exists():
+    limit = plugin_config.bili_video_max_mb * 1024 * 1024
+    if cached.is_file() and 0 < cached.stat().st_size <= limit:
         await _send_video_file(event, cached)
         return
-    limit = plugin_config.bili_video_max_mb * 1024 * 1024
-    if url:
-        # 下载前 HEAD 预检体积，超限提前说别白跑流量；HEAD 失败不挡下载（流式兜底）
-        try:
-            async with httpx.AsyncClient(timeout=10, headers=headers, follow_redirects=True) as c:
-                h = await c.head(url)
-            cl = h.headers.get("content-length", "")
-            if cl.isdigit() and int(cl) > limit:
-                await send_reply(
-                    media_matcher, event,
-                    f"❌ 视频有 {int(cl) / 1048576:.0f}MB，超过 {plugin_config.bili_video_max_mb}MB 上限",
-                    500,
-                )
-                return
-        except Exception:
-            pass
-    await send_notice(media_matcher, event, f"⬇️ 正在下载视频（≤{plugin_config.bili_video_max_mb}MB），下载好后自动发送…")
+    if _dl_lock.locked():
+        await send_reply(media_matcher, event, "已经有视频在下载了，稍等它发完再试", 500)
+        return
     async with _dl_lock:
-        loop = asyncio.get_running_loop()
-        tmp_v = VIDEO_DIR / f"_{tag}_{key}_v.tmp"
-        tmp_a = VIDEO_DIR / f"_{tag}_{key}_a.tmp"
+        await send_notice(media_matcher, event, f"⬇️ 正在下载视频（≤{plugin_config.bili_video_max_mb}MB），下载好后自动发送…")
+        timeout = plugin_config.bili_video_timeout
+
+        async def download(source: str, target: Path) -> None:
+            # 平台 Cookie 只用于官方页面/播放端点，CDN 轨道不带登录态。
+            source_headers = (
+                headers if tag == "douyin" and source.startswith(_DY_PLAY_API + "?") else UA_HEADERS
+            )
+            await asyncio.wait_for(
+                download_public_file(source, target, headers=source_headers,
+                                     timeout=timeout, max_bytes=limit),
+                timeout=timeout,
+            )
+
         try:
-            if mix:
-                await asyncio.wait_for(
-                    loop.run_in_executor(None, _download_to, mix[0], tmp_v, headers),
-                    plugin_config.bili_video_timeout,
-                )
-                await asyncio.wait_for(
-                    loop.run_in_executor(None, _download_to, mix[1], tmp_a, headers),
-                    plugin_config.bili_video_timeout,
-                )
-                if not await loop.run_in_executor(None, _mix_av, tmp_v, tmp_a, cached):
-                    await send_reply(media_matcher, event, "❌ 音视频合成失败，放弃发送", 500)
-                    return
-            else:
-                await asyncio.wait_for(
-                    loop.run_in_executor(None, _download_to, url, cached, headers),
-                    plugin_config.bili_video_timeout,
-                )
-        except asyncio.TimeoutError:
+            with TemporaryDirectory(dir=VIDEO_DIR) as workdir:
+                work = Path(workdir)
+                output = work / "video.mp4"
+                if mix:
+                    video, audio = work / "video-track.mp4", work / "audio-track.m4a"
+                    await download(mix[0], video)
+                    await download(mix[1], audio)
+                    if not await asyncio.to_thread(_mix_av, video, audio, output):
+                        await send_reply(media_matcher, event, "❌ 音视频合成失败，放弃发送", 500)
+                        return
+                else:
+                    await download(url, output)
+                size = output.stat().st_size
+                if not size:
+                    raise ValueError("视频文件为空")
+                if size > limit:
+                    raise PayloadTooLarge
+                output.replace(cached)
+        except (asyncio.TimeoutError, httpx.TimeoutException):
             await send_reply(media_matcher, event, "❌ 视频下载超时了", 500)
             return
-        except VideoDownloadError as e:
-            # 业务性失败（超限）：文案是我们拼的白名单内容，直接回显
-            await send_reply(media_matcher, event, f"❌ {e}", 500)
+        except PayloadTooLarge:
+            await send_reply(media_matcher, event, f"❌ 视频超过 {plugin_config.bili_video_max_mb}MB 上限", 500)
             return
         except Exception as e:
             logger.warning("视频下载失败 %s: %s", url, e)
             await send_reply(media_matcher, event, f"❌ 视频下载失败（{type(e).__name__}）", 500)
             return
-        finally:
-            # 临时轨一律清理；cached 命名文件只由 _download_to/_mix_av 自己落盘
-            tmp_v.unlink(missing_ok=True)
-            tmp_a.unlink(missing_ok=True)
     await _send_video_file(event, cached)
 
 
@@ -402,13 +379,13 @@ async def handle_media(event: MessageEvent):
         logger.info("media_parser 触发限流，跳过 %s", url)
         await media_matcher.finish()
 
-    host = urlparse(url).hostname or ""
+    host = web_host(url)
     try:
-        if host.endswith("xhslink.com") or host.endswith("xiaohongshu.com"):
+        if domain_matches(host, XHS_DOMAINS):
             await _handle_xhs(event, url)
-        elif "douyin.com" in host or "iesdouyin.com" in host:
+        elif domain_matches(host, DOUYIN_DOMAINS):
             await _handle_douyin(event, url)
-        elif host.endswith("xiaoheihe.cn"):
+        elif domain_matches(host, ("xiaoheihe.cn",)):
             await _handle_heybox(event, url)
     except FinishedException:
         # matcher.finish() 的正常退出方式，别当错误吃掉
@@ -430,7 +407,9 @@ async def _handle_xhs(event: MessageEvent, url: str):
         await media_matcher.finish()
     headers = {**UA_HEADERS, "Cookie": cookie}
     real = await _resolve_xhs(url)
-    m = XHS_NOTE_ID_RE.search(real)
+    if not domain_matches(web_host(real, secure=True), ("xiaohongshu.com",)):
+        raise UnsafeURL("小红书笔记须来自官方 HTTPS 来源")
+    m = XHS_NOTE_ID_RE.search(urlparse(real).path)
     if not m:
         await send_reply(media_matcher, event, "❌ 没认出这是哪条小红书笔记（链接形态不认识）", 500)
         await media_matcher.finish()
@@ -473,8 +452,10 @@ async def _handle_douyin(event: MessageEvent, url: str):
         )
         await media_matcher.finish()
     headers = {**UA_HEADERS, "Cookie": cookie}
-    real = await _resolve_douyin(url, headers)
-    m = DY_ID_RE.search(real)
+    real = await _resolve_douyin(url)
+    if not domain_matches(web_host(real), DOUYIN_DOMAINS):
+        raise UnsafeURL("抖音链接须来自官方域名")
+    m = DY_ID_RE.search(urlparse(real).path)
     if not m:
         await send_reply(media_matcher, event, "❌ 没认出这是哪条抖音（链接形态不认识）", 500)
         await media_matcher.finish()

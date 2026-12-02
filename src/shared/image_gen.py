@@ -2,20 +2,18 @@
 
 任何兼容该格式的服务都能接（OpenAI dall-e / 智谱 cogview / SiliconFlow
 Kolors / 本地部署的 OpenAI 格式网关等）。提示词只发给操作者自己配置的服务；
-响应里若给的是图片 URL，下载仍走 safe_fetch 防 SSRF——仅当 URL 主机与
-image_gen_base_url 同主机（比如服务就是本机部署的）才允许直连。
+响应里若给的是图片 URL，下载仍走 safe_fetch 防 SSRF；同来源的本地服务可直连。
 """
 
 import asyncio
 import base64
 import logging
-from urllib.parse import urlparse
 
 import httpx
 from openai import AsyncOpenAI, BadRequestError
 
 from src.shared.config import plugin_config
-from src.shared.fetch import UnsafeURL, safe_fetch
+from src.shared.fetch import PayloadTooLarge, UnsafeURL, read_bounded, safe_fetch, web_host
 
 logger = logging.getLogger("image_gen")
 
@@ -80,25 +78,33 @@ async def generate(prompt: str) -> bytes:
         raise RuntimeError("图像接口没有返回图片")
     first = items[0]
     if first.b64_json:
-        return base64.b64decode(first.b64_json)
+        limit = plugin_config.image_max_mb * 1024 * 1024
+        if len(first.b64_json) > ((limit + 2) // 3) * 4:
+            raise PayloadTooLarge("生成的图片超过体积上限")
+        image = base64.b64decode(first.b64_json)
+        if len(image) > limit:
+            raise PayloadTooLarge("生成的图片超过体积上限")
+        return image
     if first.url:
         return await _download(str(first.url))
     raise RuntimeError("图像接口返回了无法识别的数据格式")
 
 
 async def _download(url: str) -> bytes:
+    limit = plugin_config.image_max_mb * 1024 * 1024
     try:
-        resp = await safe_fetch(url)
+        resp = await safe_fetch(url, max_bytes=limit)
+        resp.raise_for_status()
         return resp.content
     except UnsafeURL:
-        # URL 来自操作者自己配置的图像服务；同主机说明可能是本机部署
-        # （127.0.0.1/内网网段），safe_fetch 会拦，这里放行直连。
-        # 不同主机仍拒绝，防止服务被诱导返回内网探针 URL。
-        url_host = urlparse(url).hostname
-        base_host = urlparse(plugin_config.image_gen_base_url).hostname
-        if url_host and url_host == base_host:
-            async with httpx.AsyncClient(timeout=60) as client:
-                resp = await client.get(url)
+        # 仅信任操作者配置的服务来源（协议、主机、端口），且不跟随重定向。
+        base = plugin_config.image_gen_base_url
+        if not web_host(url) or not web_host(base):
+            raise
+        target, origin = httpx.URL(url), httpx.URL(base)
+        if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+            raise
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False, trust_env=False) as client:
+            async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as resp:
                 resp.raise_for_status()
-                return resp.content
-        raise
+                return await asyncio.wait_for(read_bounded(resp, limit), timeout=60)

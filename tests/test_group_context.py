@@ -1,8 +1,11 @@
 """群聊上下文共享缓冲测试（临时库，覆盖隔离/持久化）。"""
 
+from datetime import datetime, timedelta
+
 import pytest
 
-from src.shared import group_context
+from src.shared import chat_store, group_context
+from src.shared.config import plugin_config
 
 
 @pytest.fixture(autouse=True)
@@ -74,3 +77,68 @@ def test_buffer_caps_at_maxlen():
     lines = group_context.recent(9, group_context.MAXLEN + 5)
     assert len(lines) == group_context.MAXLEN
     assert lines[-1] == f"u：m{group_context.MAXLEN + 9}"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    class Clock(datetime):
+        current = datetime(2026, 11, 1, 12)
+
+        @classmethod
+        def now(cls):
+            return cls.current
+
+    monkeypatch.setattr(chat_store, "datetime", Clock)
+    return Clock
+
+
+def test_prune_evicts_persisted_and_cached_group_lines(monkeypatch, clock):
+    # 保留更长的读取 TTL，单独验证调用 prune() 清库时也清理缓存。
+    monkeypatch.setattr(plugin_config, "llm_history_ttl_days", 30)
+    group_context.append(1, "旧用户", "清理前")
+    clock.current += timedelta(days=15)
+    group_context.append(2, "新用户", "仍在保留期")
+
+    assert chat_store.prune(14) == 1
+    assert group_context.recent(1, 5) == []
+    assert group_context.recent(2, 5) == ["新用户：仍在保留期"]
+    group_context.append(1, "新用户", "清理后")
+    group_context.init()
+    assert group_context.recent(1, 5) == ["新用户：清理后"]
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_expired_group_lines_not_read_or_carried_into_new_messages(monkeypatch, clock, restart):
+    monkeypatch.setattr(plugin_config, "llm_history_ttl_days", 14)
+    monkeypatch.setattr(chat_store, "_maybe_prune", lambda: None)
+    group_context.append(1, "旧用户", "先读再写")
+    group_context.append(2, "旧用户", "直接追加")
+    clock.current += timedelta(days=15)
+    if restart:
+        group_context.init()
+
+    assert group_context.recent(1, 5) == []
+    group_context.append(1, "新用户", "新消息")
+    group_context.append(2, "新用户", "新消息")
+    group_context.init()
+    assert group_context.recent(1, 5) == ["新用户：新消息"]
+    assert group_context.recent(2, 5) == ["新用户：新消息"]
+
+
+def test_group_ttl_disabled_keeps_history(monkeypatch, clock):
+    monkeypatch.setattr(plugin_config, "llm_history_ttl_days", 0)
+    group_context.append(1, "用户", "旧消息")
+    clock.current += timedelta(days=100)
+    group_context.append(1, "用户", "新消息")
+    assert group_context.recent(1, 5) == ["用户：旧消息", "用户：新消息"]
+
+
+def test_forget_author_removes_only_their_structured_group_messages():
+    group_context.append(1, "同名", "用户甲", user_id=1, message_id=1, timestamp=100)
+    group_context.append(1, "同名", "用户乙", user_id=2, message_id=2, timestamp=101)
+    group_context.append(2, "甲", "用户甲在另一群", user_id=1, message_id=3, timestamp=102)
+    assert chat_store.forget_group_author(1) == 2
+    assert group_context.recent(1, 10) == ["同名：用户乙"]
+    assert group_context.recent(2, 10) == []
+    group_context.init()
+    assert group_context.recent(1, 10, since_ts=100) == ["同名：用户乙"]

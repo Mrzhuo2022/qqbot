@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
@@ -99,10 +100,7 @@ def test_generate_url_download(monkeypatch):
 
     async def fake_fetch(url, **kw):
         assert url == "https://img.example.com/pic.png"
-
-        class R:
-            content = b"URL-BYTES"
-        return R()
+        return httpx.Response(200, content=b"URL-BYTES", request=httpx.Request("GET", url))
 
     monkeypatch.setattr(image_gen, "_client", lambda *_a: _FakeClient())
     monkeypatch.setattr(image_gen, "safe_fetch", fake_fetch)
@@ -132,8 +130,8 @@ def test_generate_url_rejects_cross_host_unsafe(monkeypatch):
         asyncio.run(image_gen.generate("一只猫"))
 
 
-def test_generate_url_allows_same_host_direct(monkeypatch):
-    """本机部署的图像服务返回同主机 URL（如 127.0.0.1）：放行直连。"""
+def test_generate_url_allows_same_origin_direct(monkeypatch):
+    """本机生图服务只允许同协议、主机和端口的图片 URL 直连。"""
     _cfg(monkeypatch, base="http://127.0.0.1:8787/v1")
 
     class _FakeImages:
@@ -159,20 +157,19 @@ def test_generate_url_allows_same_host_direct(monkeypatch):
         async def __aexit__(self, *a):
             return False
 
-        async def get(self, url):
+        @asynccontextmanager
+        async def stream(self, method, url, **kw):
             assert url == "http://127.0.0.1:8787/img/1.png"
-
-            class R:
-                content = b"LOCAL-BYTES"
-
-                def raise_for_status(self):
-                    pass
-            return R()
+            yield httpx.Response(
+                200, content=b"LOCAL-BYTES", request=httpx.Request(method, url),
+            )
 
     monkeypatch.setattr(image_gen, "_client", lambda *_a: _FakeClient())
     monkeypatch.setattr(image_gen, "safe_fetch", fake_fetch)
     monkeypatch.setattr(image_gen.httpx, "AsyncClient", _FakeHttp)
     assert asyncio.run(image_gen.generate("一只猫")) == b"LOCAL-BYTES"
+    with pytest.raises(UnsafeURL):
+        asyncio.run(image_gen._download("http://127.0.0.1:8788/img/1.png"))
 
 
 def test_generate_unconfigured_raises(monkeypatch):

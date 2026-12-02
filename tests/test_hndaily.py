@@ -6,6 +6,7 @@ import json
 
 import src.plugins.hndaily as hd
 from src.plugins.hndaily import _fmt_report, _load_report
+from src.shared import daily_delivery
 from src.shared.config import plugin_config
 
 # ── 真实 payload 形态的 fixture（hn-daily report.build_api_payload 的输出）──
@@ -146,9 +147,10 @@ def _patch_targets(monkeypatch, groups, users=()):
 
 
 def test_push_daily_dedup_by_report_date(monkeypatch):
-    settings: dict = {"hndaily:last_push": "2026-11-11"}
-    monkeypatch.setattr(hd, "get_setting", lambda k, default=None: settings.get(k, default))
-    monkeypatch.setattr(hd, "set_setting", lambda k, v: settings.__setitem__(k, v))
+    settings: dict = {"hndaily:delivery": {"2026-11-11": ["group_id:111"]}}
+    monkeypatch.setattr(hd, "_today_cn", lambda: "2026-11-11")
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, default=None: settings.get(k, default))
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: settings.__setitem__(k, v))
     _patch_targets(monkeypatch, [111])
 
     def fake_latest():
@@ -163,17 +165,17 @@ def test_push_daily_dedup_by_report_date(monkeypatch):
             return {}
 
     monkeypatch.setattr(hd, "get_bot", lambda: FakeBot())
-    assert "已经推送过" in asyncio.run(hd._push_daily())[1]  # 去重命中，不发
+    assert "已经推送过" in asyncio.run(hd._push_daily())[2]  # 去重命中，不发
 
-    settings["hndaily:last_push"] = "2026-11-10"  # 昨天推过，今天还没推
-    ok, msg = asyncio.run(hd._push_daily())
+    settings["hndaily:delivery"] = {"2026-11-10": ["group_id:111"]}
+    ok, _, msg = asyncio.run(hd._push_daily())
     assert ok == 1 and "1/1" in msg
-    assert settings["hndaily:last_push"] == "2026-11-11"  # 标记记的是报告日期
+    assert settings["hndaily:delivery"]["2026-11-11"] == ["group_id:111"]  # 标记记的是报告日期
 
 
 def test_push_daily_skips_stale_report(monkeypatch):
-    monkeypatch.setattr(hd, "get_setting", lambda k, default=None: None)
-    monkeypatch.setattr(hd, "set_setting", lambda k, v: None)
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, default=None: None)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
     _patch_targets(monkeypatch, [111])
 
     def stale():
@@ -186,7 +188,7 @@ def test_push_daily_skips_stale_report(monkeypatch):
             raise AssertionError("过期报告不该发出去")
 
     monkeypatch.setattr(hd, "get_bot", lambda: Boom())
-    ok, msg = asyncio.run(hd._push_daily())
+    ok, _, msg = asyncio.run(hd._push_daily())
     assert ok == 0 and "还不是今天的" in msg  # 可重试失败
 
     # force（管理员手动 push）允许推过期报告
@@ -197,14 +199,14 @@ def test_push_daily_skips_stale_report(monkeypatch):
             return {}
 
     monkeypatch.setattr(hd, "get_bot", lambda: FakeBot())
-    ok, msg = asyncio.run(hd._push_daily(force=True))
+    ok, _, msg = asyncio.run(hd._push_daily(force=True))
     assert ok == 1 and "1/1" in msg
 
 
 def test_push_daily_marks_pushed_only_when_delivered(monkeypatch):
     saved: dict = {}
-    monkeypatch.setattr(hd, "set_setting", lambda k, v: saved.__setitem__(k, v))
-    monkeypatch.setattr(hd, "get_setting", lambda k, default=None: saved.get(k, default))
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: saved.__setitem__(k, v))
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, default=None: saved.get(k, default))
     _patch_targets(monkeypatch, [111, 222])
 
     def fake_latest():
@@ -229,12 +231,12 @@ def test_push_daily_marks_pushed_only_when_delivered(monkeypatch):
     monkeypatch.setattr(hd, "get_bot", lambda: FakeBot(ok=False))
     result = asyncio.run(hd.push_daily(force=True))
     assert "0/2" in result
-    assert "hndaily:last_push" not in saved
+    assert "hndaily:delivery" not in saved
 
     monkeypatch.setattr(hd, "get_bot", lambda: FakeBot(ok=True))
     result = asyncio.run(hd.push_daily(force=True))
     assert "2/2" in result
-    assert saved.get("hndaily:last_push") == "2026-11-11"
+    assert saved["hndaily:delivery"]["2026-11-11"] == ["group_id:111", "group_id:222"]
 
 
 def test_push_daily_respects_group_switch(monkeypatch):
@@ -243,8 +245,8 @@ def test_push_daily_respects_group_switch(monkeypatch):
     monkeypatch.setattr(plugin_config, "group_plugin_off", {222: ["hndaily"]})
     monkeypatch.setattr(plugin_config, "group_whitelist", [])
     monkeypatch.setattr(plugin_config, "hndaily_users", [])
-    monkeypatch.setattr(hd, "set_setting", lambda k, v: None)
-    monkeypatch.setattr(hd, "get_setting", lambda k, default=None: None)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, default=None: None)
     sent = []
 
     class FakeBot:
@@ -277,15 +279,15 @@ def test_push_daily_no_targets(monkeypatch):
         raise AssertionError("没有目标就不该读文件")
 
     monkeypatch.setattr(hd, "build_latest", boom)
-    ok, msg = asyncio.run(hd._push_daily(force=True))
+    ok, _, msg = asyncio.run(hd._push_daily(force=True))
     assert ok == -1 and "没有推送目标" in msg
 
 
 def test_push_daily_falls_back_to_plain_text(monkeypatch):
     # 协议端不支持转发 API 时回落纯文本，目标仍算送达
     _patch_targets(monkeypatch, [111])
-    monkeypatch.setattr(hd, "set_setting", lambda k, v: None)
-    monkeypatch.setattr(hd, "get_setting", lambda k, default=None: None)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, default=None: None)
     sent = []
 
     class FakeBot:
@@ -312,8 +314,8 @@ def test_push_daily_falls_back_to_plain_text(monkeypatch):
 
 def test_push_daily_sends_to_users(monkeypatch):
     _patch_targets(monkeypatch, [], users=[999, 888])
-    monkeypatch.setattr(hd, "set_setting", lambda k, v: None)
-    monkeypatch.setattr(hd, "get_setting", lambda k, default=None: None)
+    monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
+    monkeypatch.setattr(daily_delivery, "get_setting", lambda k, default=None: None)
     sent = []
 
     class FakeBot:
@@ -356,23 +358,23 @@ def _patch_retry_env(monkeypatch, push_result):
 
 
 def test_auto_push_retries_when_all_failed(monkeypatch):
-    scheduled = _patch_retry_env(monkeypatch, (0, "HN 日报读不到"))
+    scheduled = _patch_retry_env(monkeypatch, (0, 2, "HN 日报读不到"))
     asyncio.run(hd._auto_push())
     assert scheduled == [([1], "hndaily_retry")]
 
 
 def test_auto_push_stops_at_retry_cap(monkeypatch):
-    scheduled = _patch_retry_env(monkeypatch, (0, "HN 日报读不到"))
+    scheduled = _patch_retry_env(monkeypatch, (0, 2, "HN 日报读不到"))
     asyncio.run(hd._auto_push(retries=hd.PUSH_RETRIES))
     assert scheduled == []
 
 
 def test_auto_push_no_retry_when_pushed_or_no_attempt(monkeypatch):
-    scheduled = _patch_retry_env(monkeypatch, (-1, "今天的 HN 日报已经推送过了"))
+    scheduled = _patch_retry_env(monkeypatch, (-1, 0, "今天的 HN 日报已经推送过了"))
     asyncio.run(hd._auto_push())
     assert scheduled == []
 
-    scheduled = _patch_retry_env(monkeypatch, (2, "已推送到 2/2 个目标"))
+    scheduled = _patch_retry_env(monkeypatch, (2, 0, "已推送到 2/2 个目标"))
     asyncio.run(hd._auto_push())
     assert scheduled == []
 

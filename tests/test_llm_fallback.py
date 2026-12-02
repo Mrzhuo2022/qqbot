@@ -2,6 +2,8 @@
 
 import asyncio
 
+import pytest
+
 import src.shared.chat_store as chat_store
 import src.shared.llm as llm
 from src.shared.config import plugin_config
@@ -15,8 +17,52 @@ def _setup(monkeypatch, main_key="k-main", fb_key="k-fb", fb_model="fb-model"):
     monkeypatch.setattr(plugin_config, "llm_fallback_api_key", fb_key)
     monkeypatch.setattr(plugin_config, "llm_fallback_model", fb_model)
     monkeypatch.setattr(plugin_config, "llm_vision_model", "vision-model")
+    monkeypatch.setattr(plugin_config, "llm_vision_api_key", "")
     llm._main_failures = 0
     llm._request_seq = 0
+
+
+def test_vision_can_use_its_own_key(monkeypatch):
+    _setup(monkeypatch, main_key="")
+    assert llm._pick_order(image=True) == []
+    monkeypatch.setattr(plugin_config, "llm_vision_api_key", "k-vision")
+    assert llm._pick_order(image=True) == ["main"]
+    assert llm._pick_order(image=False) == ["fallback"]
+
+
+@pytest.mark.parametrize("mode", ["reset", "group", "forget"])
+def test_in_flight_chat_does_not_restore_deleted_history(monkeypatch, tmp_path, mode):
+    _setup(monkeypatch)
+    chat_store.init(tmp_path / "chat.db")
+    key = "g:123:456"
+    chat_store.save_session(key, [{"role": "user", "content": "旧消息"}])
+
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_call(client, model, messages):
+            if messages[-1]["content"] == "删除前":
+                started.set()
+                await release.wait()
+            return "回复"
+
+        monkeypatch.setattr(llm, "_call_channel", fake_call)
+        monkeypatch.setattr(llm, "_channel", lambda channel, image: (None, "fake-model"))
+        before = asyncio.create_task(llm.llm_chat("sys", "删除前", key=key))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if mode == "reset":
+            llm.reset_history(key)
+        elif mode == "group":
+            llm.clear_group(123)
+        else:
+            llm.forget_user_history(456)
+        after = asyncio.create_task(llm.llm_chat("sys", "删除后", key=key))
+        release.set()
+        await asyncio.gather(before, after)
+
+    asyncio.run(run())
+    assert [message["content"] for message in chat_store.load_session(key)] == ["删除后", "回复"]
 
 
 def test_pick_order_basic(monkeypatch):
@@ -54,6 +100,23 @@ def test_pick_order_probe_cycle(monkeypatch):
     for seq in (6, 7, 8, 9):
         llm._request_seq = seq
         assert llm._pick_order(image=False) == ["fallback", "main"], seq
+
+
+def test_slow_primary_leaves_time_for_fallback(monkeypatch):
+    _setup(monkeypatch)
+    monkeypatch.setattr(plugin_config, "llm_timeout", 1)
+    monkeypatch.setattr(llm, "_channel", lambda ch, image: (None, ch))
+    calls = []
+
+    async def completion(client, model, messages):
+        calls.append(model)
+        if model == "main":
+            await asyncio.Event().wait()
+        return "备用正常"
+
+    monkeypatch.setattr(llm, "_call_channel", completion)
+    assert asyncio.run(llm.llm_chat("系统", "测试")) == "备用正常"
+    assert calls == ["main", "fallback"]
 
 
 def _fake_channels(monkeypatch, fail_main: bool, calls: list):
