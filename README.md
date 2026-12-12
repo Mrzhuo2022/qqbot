@@ -282,8 +282,8 @@ translate 翻译 / image_gen 生图 / proactive 主动回复 / voice 语音。
 
 media_parser 处理小红书/抖音/小黑盒分享链接，**直接发内容本身**（动态类
 内容短，不做 AI 总结）：图文笔记发文字+图，视频笔记/抖音视频照 B站视频
-方式下载后作为视频消息发送。小红书/抖音需登录态（免 cookie 路线已失效）：
-`.env` 配 `xhs_cookie` / `douyin_cookie`（填法同 zhihu_cookie），未配置时
+方式下载后作为视频消息发送。小红书和抖音需要登录态，在
+`.env` 配置 `xhs_cookie` / `douyin_cookie`（填法同 zhihu_cookie），未配置时
 群里提示原因。小黑盒免 cookie：SPA 页面无 SSR，直接调官方 App 的
 `link/tree` 接口（hkey 签名从网页版 JS 逆向实现），短时间高频请求会触发
 其验证码风控，属正常限流行为。
@@ -292,8 +292,10 @@ media_parser 处理小红书/抖音/小黑盒分享链接，**直接发内容本
 
 ### 1. 安装依赖
 
+准备好 Python 3.10 或更高版本和 uv，在项目根目录执行以下命令。
+
 ```bash
-uv sync
+uv sync --locked
 ```
 
 ### 2. 配置 `.env`
@@ -310,13 +312,14 @@ uv sync
 
 **方式 A：Docker（推荐，无需装 QQ 客户端）**
 
+在 `napcat/.env` 中设置 `WEBUI_TOKEN`，或通过环境变量传入独立生成的随机令牌。
+此令牌用于 WebUI 登录，与项目根目录 `.env` 中的 `onebot_access_token` 分开设置。
+
 ```bash
 cd napcat
-# 在 napcat/.env 中写入 WEBUI_TOKEN=独立生成的随机令牌，或通过环境变量传入
 docker compose up -d
+cd ..
 ```
-
-令牌为空时 Compose 会拒绝启动。此令牌用于 WebUI 登录，与根目录 `.env` 的 `onebot_access_token` 分开设置。
 
 **方式 B：Windows 本体**
 
@@ -344,29 +347,7 @@ docker compose up -d
 uv run --locked python bot.py
 ```
 
-NapCat 连上后（NoneBot 日志出现 WebSocket 连接），在群里 @它 说句话试试。
-
-### 更新机器人
-
-先停止机器人，备份 `.env` 和整个 `data/`（含可能存在的 SQLite WAL 文件），再更新代码。
-
-```bash
-git pull --ff-only
-uv sync --locked
-# 若需迁移旧库，先按下面的说明执行迁移
-uv run --locked python bot.py
-```
-
-首次启动会创建 `data/chat.sqlite3`、`data/memory.sqlite3`。默认从空库开始，
-检测到旧 `.db` 只提示，无自动导入。要延续历史，请在项目根目录、停机状态下运行
-`uv run --locked python -m src.migrate_legacy`。工具只读旧库，分别跳过已含业务记录
-的新库。默认迁移会话、成员档案和活跃统计。旧群缓存缺少作者，不迁移。旧事实缺少群号，
-如需保留，首次迁移时追加 `--private-facts`，仅在私聊使用。核对结果后自行妥善归档旧库，
-`/forget` 只清理当前库。长期未活跃的会话仍受 `llm_history_ttl_days` 限制。
-
-旧版提醒未带时区，首次启动按机器本地时区解释，再保存为带时区的时间。跨机器升级请
-先确认本地时区与原部署一致。无法识别的提醒会原样保留并跳过调度。若 `settings.json`
-无法解析，程序保留原文件和带 `.corrupt` 后缀的副本，修复或恢复备份后再启动。
+看到 WebSocket 连接成功的日志后，在允许的群里发送 `/help` 验证连接，再 @机器人测试对话。
 
 ## 自定义
 
@@ -437,18 +418,20 @@ uv run --locked python -m pytest -q  # 临时目录中执行测试，含示例�
 uv run --locked ruff check .  # 代码检查（未用变量/导入排序/常见 bug 模式），配置在 pyproject.toml
 ```
 
-## 运行时产物（严格约束）
+## 数据存储与备份
 
-**本项目所有运行时文件只写在项目文件夹内**，不往用户目录/系统目录写任何东西：
+机器人启动时会在项目根目录的 `data/` 下创建所需的数据库。配置保存在根目录的 `.env` 中。
 
 ```
 data/
-├── chat.sqlite3(+wal)   会话记忆 + 群聊上下文（每会话/每群一行，按天过期）
-├── settings.json       提醒、推送去重标记、/bot off|on 的群级开关覆盖
-├── memory.sqlite3(+wal) 长期记忆、档案和本地活跃统计
-├── videos/             视频下载临时区及可选缓存（默认确认发送后删除）
-└── cache/yt-dlp/       yt-dlp 缓存（已通过 cachedir 钉死在这里）
+├── chat.sqlite3     会话历史、摘要和群聊上下文
+├── memory.sqlite3   长期记忆、成员档案和本地活跃统计
+├── settings.json    提醒、推送记录和群级功能开关
+├── videos/          视频下载临时目录及可选缓存
+└── cache/yt-dlp/    yt-dlp 缓存
 ```
+
+备份前先停止机器人，再复制 `.env` 和整个 `data/` 目录。具体操作见[数据维护指南](docs/data-maintenance.md)。
 
 群聊图片在内存中转为 base64。控制台默认过滤 NoneBot 的原始事件正文和 HTTPX 的请求地址，
 搜索与生图日志不输出查询词和提示词。视频合成需要 ffmpeg，

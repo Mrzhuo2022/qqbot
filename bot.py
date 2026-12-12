@@ -52,10 +52,10 @@ if nonebot.get_plugin("chat") is None:
 
 if any(Path("data", name).is_file() for name in ("chat.db", "memory.db")):
     logging.warning(
-        "检测到旧版 .db 文件，当前只使用 .sqlite3。需要迁移时请停机备份，参阅 README。"
+        "检测到 .db 文件。机器人使用 .sqlite3 存储，如需导入请参阅 docs/data-maintenance.md。"
     )
 
-# 创建当前版本的本地存储，清理过期会话
+# 初始化本地存储，清理过期会话
 chat_store.init()
 memory.init()
 if plugin_config.llm_history_ttl_days > 0:
