@@ -57,12 +57,15 @@ def test_json_store_remove(tmp_path):
     assert JsonStore(path).get("k") is None
 
 
-def test_json_store_recovers_from_non_object_root(tmp_path):
+def test_json_store_preserves_non_object_root(tmp_path):
     path = tmp_path / "state.json"
     path.write_text("[]", encoding="utf-8")
-    store = JsonStore(path)
-    store.set("delivered", True)
-    assert JsonStore(path).get("delivered") is True
+    import pytest
+
+    with pytest.raises(ValueError, match="损坏"):
+        JsonStore(path)
+    assert path.read_text("utf-8") == "[]"
+    assert next(tmp_path.glob("*.corrupt")).read_text("utf-8") == "[]"
 
 
 def test_rate_limiter_removes_inactive_keys(monkeypatch):

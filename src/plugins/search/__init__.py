@@ -11,7 +11,7 @@
 - 群聊触发要求「唤醒」：@/引用 bot，或消息以 chat_wake_words 唤醒词开头
   （和 chat 的免 @ 语义一致，唤醒词前缀会剥掉再提查询词）；随口一句
   「等我搜一下哈」不该惊动 bot 还把消息吞掉；私聊不受影响
-- priority=4 + block=True 抢在 chat(5) 之前；消息以 / 开头一律让位给命令
+- priority=4 + block=True 抢在 chat(12) 之前；消息以 / 开头一律让位给命令
 - 搜索结果是典型的间接提示词注入载体：<untrusted_data> 边界包裹，命中注入
   话术启发式时加强防护并标注；来源链接由系统统一附加，不让 LLM 生成（防编造）
 - 同一查询 30 分钟内直接用缓存（省 token、省请求；指定源分开缓存），
@@ -67,7 +67,7 @@ SUSPECT_SYSTEM_EXTRA = (
 
 
 def _hit_wake_word(text: str) -> bool:
-    return any(w in text for w in plugin_config.search_wake_words)
+    return any(w and w in text for w in plugin_config.search_wake_words)
 
 
 def _wake_prefix_hit(text: str) -> bool:
@@ -88,6 +88,8 @@ def _strip_wake_prefix(text: str) -> str:
 def _extract_query(text: str) -> str:
     """触发词后面的部分作搜索词；剥完为空就用全文（如「联网 xx 最近怎么样」）。"""
     for w in plugin_config.search_wake_words:
+        if not w:
+            continue
         i = text.find(w)
         if i >= 0:
             query = text[i + len(w) :].strip(" ：:，,。.？?！!、\n")
@@ -249,7 +251,7 @@ async def search_web(client: httpx.AsyncClient, query: str) -> tuple[list[dict],
             logger.info("搜索源 %s 没结果，试下一个", name)
             all_errored = False
         except Exception as e:
-            logger.warning("搜索源 %s 失败：%s", name, e)
+            logger.warning("搜索源 %s 失败：%s", name, type(e).__name__)
     return [], "", all_errored
 
 
@@ -290,7 +292,7 @@ async def _wants_search(event: MessageEvent) -> bool:
     return True
 
 
-# 都在 priority 4：命令匹配 /search；关键词 matcher 抢在 chat(5) 之前
+# 都在 priority 4：命令匹配 /search；关键词 matcher 抢在 chat(12) 之前
 search_cmd = on_command(
     "search", aliases={"搜索"}, rule=group_plugin_allowed("search"), priority=4, block=True
 )
@@ -325,7 +327,7 @@ async def _do_search(
             else:
                 results, provider_name, errored = await search_web(client, query)
     except Exception as e:  # search_web 自身兜了各源的异常，这里只是最后防线
-        logger.warning("搜索失败 %s: %s", query, e)
+        logger.warning("搜索失败：%s", type(e).__name__)
         fail_msg = (
             f"❌ {provider} 搜索失败了，稍后再试" if provider is not None
             else "❌ 搜索服务暂时都连不上，稍后再试"
@@ -344,7 +346,7 @@ async def _do_search(
             plugin_config.reply_chunk_chars, quote=quote,
         )
         await matcher.finish()
-    logger.info("搜索「%s」命中源 %s，%d 条结果", query, provider_name, len(results))
+    logger.info("命中搜索源 %s，%d 条结果", provider_name, len(results))
 
     # 搜索结果是间接注入载体：边界包裹 + 启发式检测，照 link_parser 的防护
     results_text = _format_results(results)
@@ -356,8 +358,8 @@ async def _do_search(
     if llm.llm_ready():
         try:
             answer = await llm.llm_chat(system, prompt)
-        except Exception:
-            logger.exception("搜索总结生成失败")
+        except Exception as exc:
+            logger.warning("搜索总结生成失败：%s", type(exc).__name__)
     if not answer:
         reply = clip(sanitize_bot_output(f"🔍 搜索结果\n\n{results_text}"), plugin_config.reply_max_chars)
         await send_reply(matcher, event, reply, plugin_config.reply_chunk_chars, quote=quote)

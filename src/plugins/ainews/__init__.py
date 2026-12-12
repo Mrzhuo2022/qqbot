@@ -24,14 +24,13 @@ from nonebot_plugin_apscheduler import scheduler
 
 from src.shared.cache import TTLCache
 from src.shared.config import plugin_config
-from src.shared.daily_delivery import DailyDelivery, push_targets
+from src.shared.daily_delivery import DailyDelivery, push_targets, register_daily, run_scheduled
 from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
     UA_HEADERS,
     clip,
     group_plugin_allowed,
     is_superuser,
-    parse_hhmm,
     sanitize_bot_output,
     send_notice,
     send_reply,
@@ -66,6 +65,7 @@ async def _fetch_json(path: str) -> dict | None:
     try:
         async with httpx.AsyncClient(timeout=15, headers=UA_HEADERS) as client:
             resp = await client.get(base + path)
+            resp.raise_for_status()
             data = resp.json()
         return data if isinstance(data, dict) else None
     except Exception as e:
@@ -154,7 +154,16 @@ def _fmt_daily(report: dict) -> str:
     return clip(sanitize_bot_output("\n".join(lines)), plugin_config.reply_max_chars)
 
 
+_hot_lock = asyncio.Lock()
+_daily_lock = asyncio.Lock()
+
+
 async def build_hot() -> str | None:
+    async with _hot_lock:
+        return await _load_hot()
+
+
+async def _load_hot() -> str | None:
     cached = _hot_cache.get("hot")
     if cached is not None:
         return cached
@@ -170,8 +179,13 @@ async def build_hot() -> str | None:
 
 
 async def build_daily() -> tuple[str, str] | None:
+    async with _daily_lock:
+        return await _load_daily()
+
+
+async def _load_daily() -> tuple[str, str] | None:
     """返回 (日报日期, 格式化文本)；源失败返回 None。"""
-    cached = _daily_cache.get("daily")
+    cached = _daily_cache.get(_today_cn())
     if cached is not None:
         return cached
     payload = await _fetch_json(DAILY_PATH)
@@ -181,11 +195,11 @@ async def build_daily() -> tuple[str, str] | None:
     if report is None:
         return None
     result = (str(report.get("date")), _fmt_daily(report))
-    _daily_cache.set("daily", result)
+    _daily_cache.set(result[0], result)
     return result
 
 
-async def _push_daily(force: bool = False) -> tuple[int, int, str]:
+async def _push_daily(force: bool = False, *, expected_day: str | None = None) -> tuple[int, int, str]:
     """返回 (本次送达数, 待重试数, 描述)。无待处理目标时送达数为 -1。"""
     group_targets = [
         g
@@ -196,10 +210,15 @@ async def _push_daily(force: bool = False) -> tuple[int, int, str]:
     if not targets:
         return -1, 0, "没有推送目标：请配置 ainews_groups/ainews_users 或 group_whitelist"
     async with _delivery.lock:
+        day = expected_day or _today_cn()
+        if day != _today_cn():
+            return -1, 0, "补发已跨日，停止发送"
         daily = await build_daily()
         if daily is None:
             return 0, len(targets), "日报源失败了，稍后再试"
         date, text = daily
+        if not force and date != day:
+            return 0, len(targets), f"AI 日报尚未更新（最新 {date}），稍后重试"
         pending = _delivery.pending(date, targets, force=force)
         if not pending:
             return -1, 0, "今天的日报已经推送过了"
@@ -209,7 +228,11 @@ async def _push_daily(force: bool = False) -> tuple[int, int, str]:
             return 0, len(pending), "没有已连接的 QQ，推送失败"
         ok = 0
         for target in pending:
+            if day != _today_cn():
+                break
             field, identifier = target
+            if field == "group_id" and not group_plugin_enabled_id(identifier, "ainews"):
+                continue
             api = "send_group_msg" if field == "group_id" else "send_private_msg"
             try:
                 await bot.call_api(api, message=text, **{field: identifier})
@@ -227,46 +250,21 @@ async def push_daily(force: bool = False) -> str:
 
 
 # 定时推送失败时每 30 分钟补发未送达目标，最多 3 次
-PUSH_RETRIES = 3
-RETRY_DELAY_MIN = 30
 
 
-async def _auto_push(retries: int = 0) -> None:
-    _, failed, msg = await _push_daily()
-    logger.info("AI 日报推送：%s", msg)
-    if failed and retries < PUSH_RETRIES:
-        run_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=RETRY_DELAY_MIN)
-        scheduler.add_job(
-            _auto_push, "date", run_date=run_at, args=[retries + 1],
-            id="ainews_retry", replace_existing=True,
-        )
-        logger.info("%d 个目标待补发，%d 分钟后重试（第 %d/%d 次）",
-                    failed, RETRY_DELAY_MIN, retries + 1, PUSH_RETRIES)
+async def _auto_push(retries: int = 0, report_day: str | None = None) -> None:
+    await run_scheduled(
+        scheduler, "ainews_retry", _auto_push, _push_daily, _today_cn, retries, report_day,
+    )
 
 
 def _register_job() -> None:
-    parsed = parse_hhmm(plugin_config.ainews_time)
-    if parsed is None:
-        if plugin_config.ainews_time.strip():
-            logger.error("ainews_time 应为 HH:MM 格式，定时推送未启用")
-        return
-    hh, mm = parsed
-    scheduler.add_job(
-        _auto_push,
-        "cron",
-        hour=hh,
-        minute=mm,
-        id="ainews_daily",
-        replace_existing=True,
-        misfire_grace_time=3600,
-    )
-    logger.info("AI 日报推送已注册：每天 %02d:%02d", hh, mm)
+    register_daily(scheduler, plugin_config.ainews_time, "ainews_daily", _auto_push)
 
 
 _register_job()
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/ainews" 被当成聊天内容
 ainews_cmd = on_command(
     "ainews",
     aliases={"AI热点", "ai热点"},

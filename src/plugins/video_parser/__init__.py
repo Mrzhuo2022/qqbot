@@ -16,8 +16,6 @@ import asyncio
 import json
 import logging
 import re
-import time
-from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import NamedTuple
@@ -26,8 +24,6 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 from nonebot import get_driver, on_message, require
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, MessageSegment
-from nonebot.adapters.onebot.v11.exception import ActionFailed
-from nonebot.exception import NetworkError, WebSocketClosed
 from nonebot.params import Command
 
 require("nonebot_plugin_apscheduler")
@@ -47,6 +43,7 @@ from src.shared.utils import (
     domain_matches,
     extract_first_url,
     group_allowed,
+    has_command_prefix,
     looks_suspicious,
     sanitize_bot_output,
     sanitize_one_line,
@@ -55,6 +52,16 @@ from src.shared.utils import (
     spawn,
     wrap_untrusted,
 )
+from src.shared.video import (
+    cached_video,
+    cleanup_unconfirmed,
+    cleanup_video_cache,
+    extract_video,
+    ffmpeg_executable,
+    send_video_file,
+)
+from src.shared.video import download_limiter as _dl_limiter
+from src.shared.video import download_lock as _dl_lock
 
 logger = logging.getLogger("video_parser")
 
@@ -169,13 +176,7 @@ def extract_video_url(event: MessageEvent) -> str | None:
     return None
 
 _limiter = RateLimiter(plugin_config.parser_rate_per_min, 60)
-_dl_limiter = RateLimiter(plugin_config.bili_dl_per_min, 60)
-_dl_lock = asyncio.Lock()
-_VIDEO_ACK_TIMEOUT = 120
 _UNCONFIRMED_FILE_TTL = 300
-
-# 部分 OneBot 实现会把等待 QQ 发送事件超时包装成 ActionFailed。
-_UNCERTAIN_ACK_RE = re.compile(r"timeout|timed out|超时|EventChecker\s+Failed", re.I)
 
 VIDEO_DIR = Path("data/videos")
 YTDLP_CACHE_DIR = Path("data/cache/yt-dlp")
@@ -196,15 +197,15 @@ SUSPECT_SYSTEM_EXTRA = (
 async def _has_video_url(
     event: MessageEvent, command: tuple[str, ...] | None = Command(),
 ) -> bool:
-    if command is not None or not group_allowed(event):
+    if command is not None or not group_allowed(event) or has_command_prefix(event.get_plaintext()):
         return False
     if isinstance(event, GroupMessageEvent) and not group_plugin_enabled(event, "video_parser"):
         return False
     return extract_video_url(event) is not None
 
 
-# priority=4 抢在 chat(5)/link_parser(10) 之前处理，避免被对话插件截胡
-video_matcher = on_message(rule=_has_video_url, priority=4, block=True)
+# 明确命令和自然语言请求优先，视频解析早于普通聊天。
+video_matcher = on_message(rule=_has_video_url, priority=6, block=True)
 
 
 def _fmt_duration(seconds) -> str:
@@ -251,9 +252,7 @@ async def _fetch_bili_info(bvid: str) -> dict:
     return {"title": str(data.get("title") or "未知标题"), "info_text": info_text}
 
 
-def _ytdlp_extract(url: str) -> dict:
-    import yt_dlp
-
+async def _ytdlp_extract(url: str) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -262,8 +261,7 @@ def _ytdlp_extract(url: str) -> dict:
         # 缓存钉死在项目 data/ 内，不污染用户目录
         "cachedir": str(YTDLP_CACHE_DIR),
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    info = await extract_video(url, opts, download=False)
     desc = (info.get("description") or "")[:3000]
     info_text = (
         f"标题：{info.get('title')}\n"
@@ -329,9 +327,7 @@ def _bili_video(bvid: str | None, url: str = "") -> _BiliVideo | None:
     return _BiliVideo(bvid, page or None)
 
 
-def _download_bili_video(video: _BiliVideo, directory: Path) -> Path:
-    """yt-dlp 下载B站视频到临时目录；同步阻塞，调用方需丢线程池。"""
-    import yt_dlp
+async def _download_bili_video(video: _BiliVideo, directory: Path) -> Path:
     opts: dict = {
         # B站清晰度档位指短边：竖屏视频 height 很大，所以要 width/height 双条件；
         # 全部是 DASH 分离流，必须 bv*+ba 合成（需 ffmpeg）。
@@ -343,9 +339,7 @@ def _download_bili_video(video: _BiliVideo, directory: Path) -> Path:
         ),
         "merge_output_format": "mp4",
         "max_filesize": plugin_config.bili_video_max_mb * 1024 * 1024,
-        "match_filter": yt_dlp.utils.match_filter_func(
-            f"duration<={plugin_config.bili_video_max_min * 60}"
-        ),
+        "match_filter": f"duration<={plugin_config.bili_video_max_min * 60}",
         "outtmpl": str(directory / "%(id)s.%(ext)s"),
         "cachedir": str(YTDLP_CACHE_DIR),
         "noplaylist": True,
@@ -356,15 +350,14 @@ def _download_bili_video(video: _BiliVideo, directory: Path) -> Path:
         "noprogress": True,
     }
     if plugin_config.ffmpeg_path:
-        opts["ffmpeg_location"] = plugin_config.ffmpeg_path
+        opts["ffmpeg_location"] = ffmpeg_executable() or plugin_config.ffmpeg_path
     if plugin_config.bili_cookie:
         opts["http_headers"] = {"Cookie": plugin_config.bili_cookie}
 
     url = f"https://www.bilibili.com/video/{video.bvid}"
     if video.page is not None:
         url += f"?p={video.page}"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    info = await extract_video(url, opts, download=True)
     if info and "entries" in info:
         raise VideoDownloadError("不支持合集/多P，请发单个视频的链接")
     return _resolve_video_file(info or {}, plugin_config.bili_video_max_mb, directory)
@@ -544,7 +537,7 @@ async def _send_dynamic(event: MessageEvent, content: dict) -> None:
             if image:
                 await video_matcher.send(MessageSegment.image(image[0]))
         except Exception:
-            logger.exception("动态图片发送失败 %s", url)
+            logger.warning("动态图片发送失败")
     await video_matcher.finish()
 
 
@@ -596,39 +589,12 @@ async def _resolve_bili_video(url: str) -> _BiliVideo | None:
     except NotAVideoLink:
         raise
     except Exception as e:
-        logger.warning("BV 号解析失败 %s: %s", url, e)
+        logger.warning("BV 号解析失败：%s", type(e).__name__)
         return None
 
 
 def _cleanup_cache(directory: Path | None = None) -> int:
-    """按保留天数 + 文件夹容量双限清理视频缓存，返回删除的文件数。
-
-    超容量时从最旧（mtime 最小）的文件开始删。
-    """
-    target = directory or VIDEO_DIR
-    if not target.exists():
-        return 0
-    now = time.time()
-    removed = 0
-    files = [p for p in target.iterdir() if p.is_file()]
-    keep_days = plugin_config.bili_video_keep_days
-    if keep_days > 0:
-        for p in files:
-            if now - p.stat().st_mtime > keep_days * 86400:
-                p.unlink(missing_ok=True)
-                removed += 1
-    files = [p for p in target.iterdir() if p.is_file()]
-    cap = plugin_config.bili_video_cache_mb * 1024 * 1024
-    if cap > 0:
-        total = sum(p.stat().st_size for p in files)
-        for p in sorted(files, key=lambda p: p.stat().st_mtime):
-            if total <= cap:
-                break
-            size = p.stat().st_size
-            p.unlink(missing_ok=True)
-            total -= size
-            removed += 1
-    return removed
+    return cleanup_video_cache(directory or VIDEO_DIR)
 
 
 def _cleanup_job() -> None:
@@ -642,36 +608,8 @@ scheduler.add_job(
 )
 
 
-def _video_delivery_uncertain(exc: Exception) -> bool:
-    if isinstance(exc, (NetworkError, WebSocketClosed, OSError, asyncio.TimeoutError)):
-        return True
-    if isinstance(exc, ActionFailed):
-        details = " ".join(str(exc.info.get(key, "")) for key in ("message", "wording"))
-        return bool(_UNCERTAIN_ACK_RE.search(details))
-    return False
-
-
 async def _send_video_file(path: Path) -> bool:
-    """提交视频一次。返回是否可以立即清理临时文件。"""
-    segment = MessageSegment.video(path.resolve().as_uri())
-    api_timeout = get_driver().config.api_timeout
-    timeout = None if api_timeout is None else max(api_timeout, _VIDEO_ACK_TIMEOUT)
-    try:
-        await video_matcher.send(segment, _timeout=timeout)
-    except Exception as exc:
-        if _video_delivery_uncertain(exc):
-            logger.warning("QQ 未确认视频送达：%s（%s）", path.name, exc)
-            return False
-        logger.exception("视频发送失败：%s", path.name)
-        await video_matcher.send("视频已下载，但发送失败，稍后再试试吧")
-    return True
-
-
-async def _cleanup_unconfirmed_video(workdir: TemporaryDirectory) -> None:
-    try:
-        await asyncio.sleep(_UNCONFIRMED_FILE_TTL)
-    finally:
-        workdir.cleanup()
+    return await send_video_file(video_matcher, path, get_driver().config.api_timeout)
 
 
 async def _send_video(event: MessageEvent, video: _BiliVideo) -> None:
@@ -690,12 +628,11 @@ async def _send_video(event: MessageEvent, video: _BiliVideo) -> None:
 
     part = f"_p{video.page}" if video.page is not None else ""
     cached_path = VIDEO_DIR / f"{video.bvid}{part}.mp4"
-    if cached_path.is_file() and 0 < cached_path.stat().st_size <= (
-        plugin_config.bili_video_max_mb * 1024 * 1024
-    ):
+    cached = cached_video(cached_path)
+    if cached:
         if not plugin_config.bili_video_silent:
             await video_matcher.send("♻️ 命中视频缓存，直接发送")
-        await _send_video_file(cached_path)
+        await _send_video_file(cached)
         return
 
     async with _dl_lock:
@@ -707,12 +644,10 @@ async def _send_video(event: MessageEvent, video: _BiliVideo) -> None:
         VIDEO_DIR.mkdir(parents=True, exist_ok=True)
         workdir = TemporaryDirectory(dir=VIDEO_DIR, ignore_cleanup_errors=True)
         try:
-            download = asyncio.create_task(
-                asyncio.to_thread(_download_bili_video, video, Path(workdir.name))
-            )
             try:
                 path = await asyncio.wait_for(
-                    asyncio.shield(download), timeout=plugin_config.bili_video_timeout,
+                    _download_bili_video(video, Path(workdir.name)),
+                    timeout=plugin_config.bili_video_timeout,
                 )
             except (asyncio.TimeoutError, TimeoutError):
                 await video_matcher.send("视频下载超时了，试试短一点的视频吧")
@@ -724,20 +659,15 @@ async def _send_video(event: MessageEvent, video: _BiliVideo) -> None:
                 logger.warning("视频下载失败 %s: %s", video.bvid, e)
                 await video_matcher.send("视频下载失败了，稍后再试试吧")
                 return
-            finally:
-                # 线程无法取消，等它结束再清理临时目录和释放下载锁。
-                if not download.done():
-                    with suppress(Exception):
-                        await asyncio.shield(download)
             keep = plugin_config.bili_video_keep
             if keep:
                 path = path.replace(cached_path.with_suffix(path.suffix))
             can_cleanup = await _send_video_file(path)
             if keep and can_cleanup:
-                spawn(asyncio.to_thread(_cleanup_cache))
+                spawn(asyncio.to_thread(_cleanup_cache, VIDEO_DIR))
             elif not keep and not can_cleanup:
                 # 协议端可能仍在读取该路径准备上传，给它留出时间。
-                spawn(_cleanup_unconfirmed_video(workdir))
+                spawn(cleanup_unconfirmed(workdir, _UNCONFIRMED_FILE_TTL))
                 workdir = None
         finally:
             if workdir is not None:
@@ -752,7 +682,7 @@ async def handle_video(event: MessageEvent):
     if not _limiter.check(
         event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
     ):
-        logger.info("video_parser 触发限流，跳过 %s", url)
+        logger.info("video_parser 触发限流")
         await video_matcher.finish()
 
     await send_notice(video_matcher, event, "⏳ 正在解析链接内容，稍等一会儿…")
@@ -795,9 +725,9 @@ async def handle_video(event: MessageEvent):
                 raise VideoDownloadError("未找到 BV 号（可能是动态/直播/专栏链接）")
             info = await _fetch_bili_info(video.bvid)
         else:
-            # yt-dlp 是同步阻塞的，丢线程池跑
+            # 元数据抓取同样使用可终止的独立进程。
             info = await asyncio.wait_for(
-                asyncio.to_thread(_ytdlp_extract, url), timeout=120
+                _ytdlp_extract(url), timeout=120
             )
     except VideoDownloadError as e:
         # 业务性失败（风控/无信息等）：文案是我们拼的白名单内容，直接回显
@@ -805,7 +735,7 @@ async def handle_video(event: MessageEvent):
     except (asyncio.TimeoutError, TimeoutError):
         await video_matcher.finish("链接解析超时了，稍后再试试吧")
     except Exception as e:
-        logger.warning("视频解析失败 %s: %s", url, e)
+        logger.warning("视频解析失败：%s", type(e).__name__)
         await video_matcher.finish("链接解析失败了，稍后再试试吧")
 
     info_text = info["info_text"]

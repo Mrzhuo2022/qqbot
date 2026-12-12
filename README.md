@@ -105,7 +105,12 @@ bot 不需要 @、不需要唤醒词，像普通群友一样看群聊、接话�
 `{"news": [...]}` 结构的接口；`daily_news_intro=true` 时 LLM 会写一句早安导语。
 每日按日期和目标群记录送达状态。定时推送失败后每 30 分钟补发未送达的目标，
 最多 3 次；管理员用 `/news push` 可强制向全部目标推送。
-群级开关：`/bot off 新闻`，该群的定时推送和 `/news` 命令都停用。
+群级开关用 `/bot off 新闻`，该群的定时推送和 `/news` 命令都会停用。
+
+新闻、AI 日报、HN 日报和群聊晚报的自动补发都只在原报告日内进行。新闻和晚报
+按调度器时区划分日期，AI 日报和 HN 日报按北京时间核对源站日期。定时任务遇到
+旧期内容会等待源更新。普通新闻未提供日期时按抓取当天处理。晚报只统计报告日
+零点至次日零点前的消息。
 
 ⚠️ 默认新闻源是社区免费接口（第三方），不稳定属正常——挂了换源或等镜像恢复。
 
@@ -132,7 +137,7 @@ AI 热点榜 Top 10（公共接口，匿名可用，本地缓存 10 分钟）；
 （`hndaily_groups`，留空跟随 `group_whitelist`）和指定个人 QQ 号
 （`hndaily_users`，私聊推送；两类目标可同时配，都空则不推）。
 以**合并转发消息**发送：汇总节点 + 每条目一节点，报告再长都完整、
-链接可点、只占一条消息；协议端不支持转发时回落纯文本分段。
+链接可点、只占一条消息。协议端不支持转发时按原顺序分段发送全文，全部成功后才登记送达。
 推送时间要配在 hn-daily 生成时间之后（生成时间在 hn-daily 那边配置）。
 按报告日期和目标保存送达状态；报告延迟或有目标发送失败时，每 30 分钟重试，
 最多 3 次，已送达的目标会跳过。`/hndaily push` 会强制向全部目标推送。
@@ -193,7 +198,8 @@ key 或搜索失败都直说，不会偷偷回落到其他源。
 - 提醒存 `data/settings.json`，重启不丢：没响的自动重排；停机超过 1 小时错过的
   视为过期不再补发；发送失败（bot 掉线）每分钟重试、最多 3 次
 - 提醒文本过净化器（剥 CQ 码），用户不能借提醒消息让 bot 发任意消息段
-- 群级开关：`/bot off 提醒`
+- 到点时重新检查群白名单和提醒开关。若群已移出白名单或已执行 `/bot off 提醒`，
+  该条群提醒取消，重新启用后不补发。私聊提醒不受群开关影响。
 
 ## 水群排行
 
@@ -262,7 +268,7 @@ Jev 可以不联网、不花 key——本地跑开源的 [laya](https://huggingf
 （中文或英文都行，如 `/bot off 聊天`），写入 settings.json 重启不丢，
 优先于 `.env` 的 `group_plugin_off` 默认值。可开关的功能：chat 聊天 / link_parser 链接 /
 video_parser 视频 / media_parser 媒体解析 / forward_parser 转发解析 / chat_analyze 群聊分析 / quote 一言 /
-news 新闻 / group_digest 晚报 / remind 提醒 / rank 排行 / weather 天气 /
+news 新闻 / ainews AI热点 / hndaily HN日报 / search 搜索 / group_digest 晚报 / remind 提醒 / rank 排行 / weather 天气 /
 translate 翻译 / image_gen 生图 / proactive 主动回复 / voice 语音。
 其中 link_parser 只处理 `link_parser_whitelist` 白名单内的重点平台
 （默认：知乎/微信公众号/B站专栏，域名后缀匹配，想加其他网站自己补域名），
@@ -298,7 +304,7 @@ uv sync
 - `llm_api_key`：任意 OpenAI 兼容服务的 key，改 `llm_base_url` / `llm_model` 切换厂商
 - `superusers`：填你的 QQ 号，**必须带引号**（`/bot` 管理命令只认它）：`superusers=["123456789"]`；
   不带引号会被当成数字，NoneBot 启动直接报错
-- `group_whitelist`：建议先填上你自己的测试群号 `[]` → `[123456789]`
+- `group_whitelist`：非空时只处理名单内的群消息，包括管理命令和上下文采集。显式指定的定时推送群也必须在白名单内。私聊不受影响。建议先填测试群号 `[]` → `[123456789]`
 
 ### 3. 安装并启动 NapCat（协议端）
 
@@ -306,9 +312,11 @@ uv sync
 
 ```bash
 cd napcat
-# 编辑 docker-compose.yml：WEBUI_TOKEN 改掉
+# 在 napcat/.env 中写入 WEBUI_TOKEN=独立生成的随机令牌，或通过环境变量传入
 docker compose up -d
 ```
+
+令牌为空时 Compose 会拒绝启动。此令牌用于 WebUI 登录，与根目录 `.env` 的 `onebot_access_token` 分开设置。
 
 **方式 B：Windows 本体**
 
@@ -340,16 +348,25 @@ NapCat 连上后（NoneBot 日志出现 WebSocket 连接），在群里 @它 说
 
 ### 更新机器人
 
-在部署目录停止旧的机器人进程，拉取已推送到远端的代码，然后重新启动。
+先停止机器人，备份 `.env` 和整个 `data/`（含可能存在的 SQLite WAL 文件），再更新代码。
 
 ```bash
 git pull --ff-only
+uv sync --locked
+# 若需迁移旧库，先按下面的说明执行迁移
 uv run --locked python bot.py
 ```
 
-`uv run --locked` 按锁文件同步依赖。首次启动时会创建
-`data/chat.sqlite3` 和 `data/memory.sqlite3`，聊天历史、长期记忆和本地排行从空库开始。
-`.env` 是部署机器上的配置文件，可以继续使用。
+首次启动会创建 `data/chat.sqlite3`、`data/memory.sqlite3`。默认从空库开始，
+检测到旧 `.db` 只提示，无自动导入。要延续历史，请在项目根目录、停机状态下运行
+`uv run --locked python -m src.migrate_legacy`。工具只读旧库，分别跳过已含业务记录
+的新库。默认迁移会话、成员档案和活跃统计。旧群缓存缺少作者，不迁移。旧事实缺少群号，
+如需保留，首次迁移时追加 `--private-facts`，仅在私聊使用。核对结果后自行妥善归档旧库，
+`/forget` 只清理当前库。长期未活跃的会话仍受 `llm_history_ttl_days` 限制。
+
+旧版提醒未带时区，首次启动按机器本地时区解释，再保存为带时区的时间。跨机器升级请
+先确认本地时区与原部署一致。无法识别的提醒会原样保留并跳过调度。若 `settings.json`
+无法解析，程序保留原文件和带 `.corrupt` 后缀的副本，修复或恢复备份后再启动。
 
 ## 自定义
 
@@ -363,21 +380,25 @@ uv run --locked python bot.py
   三项都填后，主通道失败自动切备用、每 5 次请求探活主通道一次，恢复自动切回
   （图片理解不走备用；`/bot status` 能看主通道健康状态）。
 - **图片理解**：`llm_vision_model` 填一个 vision 模型（如 `glm-4v-flash`）即可，发图 @机器人 触发。
-  vision 走的厂商和主模型不同时，用 `llm_vision_base_url` / `llm_vision_api_key` 单独配
+  视觉地址与主模型的协议、主机或端口不同时必须单配 `llm_vision_api_key`，否则停用视觉通道。
   （留空跟随主配置）。
 - **图像生成**：`image_gen_api_key` + `image_gen_model` 填好即可启用 `/image`（`/生图` 同义），任何 OpenAI
   `images/generations` 兼容服务都行（OpenAI dall-e / 智谱 CogView / SiliconFlow Kolors，
-  示例见 `.env.example`）。本地模型/排队慢的服务把 `image_gen_timeout` 调大（默认 180 秒）。
+  示例见 `.env.example`）。`image_gen_timeout` 控制生成时限（默认 180 秒）。全局一次生成一张，
+  另可排队 `image_gen_queue_size=4` 个请求（0 表示不排队），等待超过
+  `image_gen_queue_timeout=180` 秒自动取消。
 - **语音回复（TTS）**：`tts_model` 填好即启用，任何 OpenAI `audio/speech` 兼容服务都行
   （`tts_api_url` 留空走 OpenAI 官方）。像其他功能一样用 `/bot off|on 语音` 按群开关
   （默认开；TTS 未配置时开关开着也不生效）。开启后 bot 回复转成语音消息：
-  短回复纯语音，长产出（新闻/晚报）语音念开头 + 完整文字照发；TTS 服务挂了自动回落纯文字。
+  普通短回复可只发语音。带链接、命令、数字或代码时保留文字，长回复附完整文字。语音服务失败时回落文字。
   协议端需支持语音发送（NapCat 发语音要能调到 ffmpeg 做 wav→silk 转码）。
   音色/语速用 `tts_voice` / `tts_speed`，单条语音长度用 `tts_max_chars` 控制。
 - **抓取体积上限**：`fetch_max_mb`（默认 10），网页/图片/短链解析的响应超过即中断下载，
   防超大文件撑爆内存；图片另有 `image_max_mb` 单独限制 vision 输入。
 - **让 bot 懂群聊氛围**：`chat_group_context=15`（注入最近 15 条群消息作上下文）；
   引用 bot 消息/引用消息+@ 时，被引用的内容会自动带给 LLM。
+  `chat_group_context=0` 只停用对话注入。`group_context_enabled=false` 会停止本地群上下文的
+  采集和读取，不删除已有记录，不影响个人会话、活跃统计及插件按需拉取 QQ 历史。
 - **会话保留期**：`llm_history_ttl_days=14`，超过 N 天没聊的会话/群上下文自动清理
   （0 = 永久保留）；`/reset` 只清自己的，`/bot clear all` 清整群。
 - **历史压缩**：`llm_history_compress=true`（默认）超限旧轮压成滚动摘要，
@@ -405,15 +426,15 @@ uv run --locked python bot.py
   群历史拉取 `history.py`、限流 `rate_limit.py`、缓存 `cache.py`、
   持久化 `storage.py`、长期记忆 `memory.py`。
 
-群消息在响应器分发前统一收集。优先级约定：`admin(3)` → `video_parser(4)` / 命令类(`4`) → `chat(5)` → `forward_parser(9)` →
-`link_parser(10)` → `proactive(20)`（命令类一律放 4，
-否则会被 chat 抢走）。
+白名单过滤和群消息采集在响应器分发前执行。处理顺序为管理命令（3）、一般命令和明确搜索（4）、
+自然语言翻译及生图（5）、视频（6）、媒体（8）、合并转发（9）、网页（10）、聊天（12）、主动回复（20）。
+有命令前缀的消息不会触发聊天兜底。包含可解析链接的问题优先使用对应解析器，明确搜索请求优先搜索。
 
 ## 开发与测试
 
 ```bash
-uv run pytest -q     # 执行全部测试
-uv run ruff check .  # 代码检查（未用变量/导入排序/常见 bug 模式），配置在 pyproject.toml
+uv run --locked python -m pytest -q  # 临时目录中执行测试，含示例配置启动与模拟消息分发
+uv run --locked ruff check .  # 代码检查（未用变量/导入排序/常见 bug 模式），配置在 pyproject.toml
 ```
 
 ## 运行时产物（严格约束）
@@ -425,13 +446,13 @@ data/
 ├── chat.sqlite3(+wal)   会话记忆 + 群聊上下文（每会话/每群一行，按天过期）
 ├── settings.json       提醒、推送去重标记、/bot off|on 的群级开关覆盖
 ├── memory.sqlite3(+wal) 长期记忆、档案和本地活跃统计
-├── videos/             视频下载临时区（发送成功后立即删除）
+├── videos/             视频下载临时区及可选缓存（默认确认发送后删除）
 └── cache/yt-dlp/       yt-dlp 缓存（已通过 cachedir 钉死在这里）
 ```
 
-群聊图片只在内存里转 base64，从不落盘；日志只输出到控制台。没有 ffmpeg 也无碍：
-它是系统级工具（winget 安装），不属于项目产物；若要求绝对干净，可改用项目内便携版
-（把 ffmpeg 解压到 `tools/ffmpeg` 并更新 `.env` 的 `ffmpeg_path`，再卸载 winget 版）。
+群聊图片在内存中转为 base64。控制台默认过滤 NoneBot 的原始事件正文和 HTTPX 的请求地址，
+搜索与生图日志不输出查询词和提示词。视频合成需要 ffmpeg，
+`ffmpeg_path` 可填 bin 目录或可执行文件路径，留空时使用系统 PATH。
 
 ## 安全：提示词注入防护
 
@@ -463,16 +484,17 @@ data/
 - yt-dlp 站点解析偶尔失败属正常，它更新很勤，`uv lock --upgrade-package yt-dlp` 升级即可。
 - 大群使用建议开启 `group_whitelist`；解析类（链接/视频/转发）限流比聊天紧
   （`parser_rate_per_min` 默认每群每分钟 4 次，超了静默跳过）。
-- B站视频下载依赖 ffmpeg（`ffmpeg_path` 指向其 bin 目录）。未登录最高 480p，
+- B站视频下载依赖 ffmpeg。未登录最高 480p，
   配 `bili_cookie` 可提高清晰度；合集/多P、超时长/超大小上限的视频只回总结不下载。
 - **视频消息要有封面，NapCat 也需要 ffmpeg**：把 `ffmpeg.exe`/`ffprobe.exe` 复制到
   NapCat 目录的 `ffmpeg/` 子目录（NapCat 优先在此查找，其次 PATH），重启 NapCat 生效；
   缺失时能发视频但无封面。
-- **视频缓存**：`bili_video_keep=true` 时视频按 BV 号保存在 `data/videos/`，
-  同一视频再次发送直接回缓存（秒发、不重新下载）；`bili_video_keep_days`（默认 7 天）
-  和 `bili_video_cache_mb`（默认 500MB，超限从最旧开始删）双限自动清理，每小时跑一次。
-  默认 `false` 为发完即删。裸 BV 号、完整链接、B站 App 分享卡片三种发法均可触发。
-- **视频发送回执**：B 站视频默认等待最多 120 秒，较长的全局 API 超时设置继续生效。
+- **视频缓存**　B 站和其他媒体插件共用 `bili_video_keep`。默认 `false` 不复用缓存，
+  确认发送后清理临时目录。启用后按 BV 号或平台与内容 ID 存到 `data/videos/`。
+  每小时按 `bili_video_keep_days`（默认 7 天）和 `bili_video_cache_mb`（默认 500 MB）
+  清理，超出容量时先删除最旧的视频。下载与合成共用 `bili_video_timeout` 秒的时限，
+  超时后终止本次处理进程并释放下载锁。
+- **视频发送回执**　默认等待 120 秒，较长的全局 API 超时设置继续生效。
   协议端回执超时或连接中断时只记日志，临时视频再保留 5 分钟供协议端继续上传。
 - **静默直发**：`bili_video_silent=true` 时B站视频链接跳过摘要解析（省一次接口
   +LLM 调用），也不发「正在下载/缓存命中」过程提示——⏳ 之后直接发视频文件本身；

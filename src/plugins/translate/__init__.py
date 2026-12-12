@@ -103,10 +103,10 @@ def _nl_translate_ready(event: MessageEvent) -> bool:
     return llm.llm_ready() and parse_nl_translate(event.get_plaintext()) is not None
 
 
-# 同为优先级 4：命令 matcher 先注册，"/翻译 ..." 会被命令先吃掉不会重复触发
+# 显式命令在自然语言请求之前处理。
 nl_translate = on_message(
     rule=Rule(group_plugin_allowed("translate"), _nl_translate_ready),
-    priority=4, block=True,
+    priority=5, block=True,
 )
 
 
@@ -138,7 +138,7 @@ async def _do_translate(matcher, event: MessageEvent, target: str, text: str) ->
     await matcher.finish()
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/translate" 被当成聊天内容
+# 优先级 4：抢在 chat(12) 之前，避免 "/translate" 被当成聊天内容
 translate_cmd = on_command(
     "translate", aliases={"翻译"}, rule=group_plugin_allowed("translate"), priority=4, block=True
 )

@@ -1,13 +1,13 @@
 """群聊晚报插件测试：生成门槛、素材时间过滤、推送去重与群级开关。"""
 
 import asyncio
-import datetime as dt
 
 from src.plugins import group_digest as gd
 from src.shared import daily_delivery
 from src.shared.config import plugin_config
 
-TS_TODAY = int(dt.datetime.combine(dt.date.today(), dt.time.min).timestamp()) + 3600
+TS_START, TS_END = gd._day_bounds(gd._today())
+TS_TODAY = TS_START + 3600
 TS_YESTERDAY = TS_TODAY - 86400
 
 
@@ -104,7 +104,24 @@ def test_collect_today_falls_back_to_only_dated_current_messages(tmp_path):
     gd.group_context.init(tmp_path / "chat.db")
     gd.group_context.append(10000, "一", "昨天", timestamp=TS_YESTERDAY)
     gd.group_context.append(10000, "二", "今天", timestamp=TS_TODAY)
-    assert asyncio.run(gd._collect_today(DeadApiBot(), 10000)) == ["二：今天"]
+    gd.group_context.append(10000, "三", "明天", timestamp=TS_END)
+    assert asyncio.run(gd._collect_today(DeadApiBot(), 10000, gd._today())) == ["二：今天"]
+
+
+def test_report_uses_scheduler_day_and_excludes_next_midnight(monkeypatch):
+    import datetime as dt
+
+    monkeypatch.setattr(gd.scheduler, "timezone", dt.timezone(dt.timedelta(hours=-5)))
+    monkeypatch.setattr(plugin_config, "digest_min_messages", 1)
+    day = "2026-01-01"
+    start, end = gd._day_bounds(day)
+    assert start == dt.datetime(2026, 1, 1, 5, tzinfo=dt.timezone.utc).timestamp()
+    messages = [_msg(i, 1, str(i), ts) for i, ts in enumerate([start-1, start, end-1, end])]
+    captured = _patch_llm(monkeypatch)
+    text, status = asyncio.run(gd.build_digest(FakeBot(messages), 1, day=day))
+    assert status == "ok" and day in text
+    assert "用户1：1\n用户1：2" in captured["prompt"]
+    assert "用户1：0" not in captured["prompt"] and "用户1：3" not in captured["prompt"]
 
 
 def test_push_digest_marks_pushed_only_when_delivered(monkeypatch):
@@ -114,7 +131,7 @@ def test_push_digest_marks_pushed_only_when_delivered(monkeypatch):
     monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: saved.__setitem__(k, v))
     monkeypatch.setattr(gd, "group_plugin_enabled_id", lambda g, p: True)
 
-    async def fake_digest(bot, gid):
+    async def fake_digest(bot, gid, *, day):
         return ("🌙 群聊晚报", "ok")
 
     async def nosleep(_):
@@ -143,7 +160,7 @@ def test_push_digest_skips_disabled_group(monkeypatch):
     # 群 222 关掉了晚报插件
     monkeypatch.setattr(gd, "group_plugin_enabled_id", lambda g, p: g != 222)
 
-    async def fake_digest(bot, gid):
+    async def fake_digest(bot, gid, *, day):
         return ("🌙 群聊晚报", "ok")
 
     async def nosleep(_):
@@ -177,7 +194,7 @@ def test_reason_text_covers_all_failures():
 def _patch_retry_env(monkeypatch, push_result):
     scheduled = []
 
-    async def fake_push(force=False):
+    async def fake_push(force=False, *, expected_day=None):
         return push_result
 
     monkeypatch.setattr(gd, "_push_digest", fake_push)
@@ -191,7 +208,7 @@ def _patch_retry_env(monkeypatch, push_result):
 def test_auto_digest_retries_when_failed(monkeypatch):
     scheduled = _patch_retry_env(monkeypatch, (0, 2, "晚报已推送到 0/2 个群，2 个群失败"))
     asyncio.run(gd._auto_digest())
-    assert scheduled == [([1], "group_digest_retry")]
+    assert scheduled == [([1, gd._today()], "group_digest_retry")]
 
 
 def test_auto_digest_no_retry_for_quiet_or_pushed(monkeypatch):
@@ -207,7 +224,7 @@ def test_auto_digest_no_retry_for_quiet_or_pushed(monkeypatch):
 
 def test_auto_digest_stops_at_retry_cap(monkeypatch):
     scheduled = _patch_retry_env(monkeypatch, (0, 2, "全失败"))
-    asyncio.run(gd._auto_digest(retries=gd.PUSH_RETRIES))
+    asyncio.run(gd._auto_digest(retries=daily_delivery.PUSH_RETRIES))
     assert scheduled == []
 
 
@@ -217,7 +234,7 @@ def test_push_digest_summary_separates_quiet_and_failed(monkeypatch):
     monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: None)
     monkeypatch.setattr(gd, "group_plugin_enabled_id", lambda g, p: True)
 
-    async def fake_digest(bot, gid):
+    async def fake_digest(bot, gid, *, day):
         return (None, "quiet") if gid == 111 else (None, "llm")
 
     async def nosleep(_):

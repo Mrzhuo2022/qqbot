@@ -3,12 +3,15 @@
 import asyncio
 import base64
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from openai import BadRequestError
 from openai.types.image import Image
 
+from src.plugins import image_gen as draw
 from src.plugins.image_gen import parse_nl_prompt
 from src.shared import image_gen
 from src.shared.config import plugin_config
@@ -205,3 +208,41 @@ def test_nl_prompt_rejects_non_imperative():
     assert parse_nl_prompt("/生图 猫") is None
     assert parse_nl_prompt("") is None
     assert parse_nl_prompt("今天天气不错") is None
+
+@pytest.mark.parametrize("state", ["full", "timeout", "cancel"])
+def test_draw_queue_limits_and_cancellation(monkeypatch, state):
+    class Finished(Exception):
+        pass
+
+    async def finish(*args):
+        raise Finished(*args)
+
+    matcher = SimpleNamespace(finish=finish)
+    notice = AsyncMock()
+    generate = AsyncMock()
+    monkeypatch.setattr(draw, "_gen_lock", asyncio.Lock())
+    monkeypatch.setattr(draw, "_admitted", 1)
+    monkeypatch.setattr(draw, "_limiter", SimpleNamespace(check=lambda _: True))
+    monkeypatch.setattr(draw, "send_notice", notice)
+    monkeypatch.setattr(image_gen, "generate", generate)
+    monkeypatch.setattr(plugin_config, "image_gen_queue_size", 0 if state == "full" else 1)
+    monkeypatch.setattr(plugin_config, "image_gen_queue_timeout", 0.05)
+
+    async def run():
+        async with draw._gen_lock:
+            task = asyncio.create_task(draw._do_draw(matcher, SimpleNamespace(user_id=7), "猫"))
+            if state == "cancel":
+                await asyncio.sleep(0)
+                assert draw._admitted == 2
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(Finished, match="已满" if state == "full" else "排队超时"):
+                    await task
+            assert draw._gen_lock.locked()
+            assert draw._admitted == 1
+
+    asyncio.run(run())
+    generate.assert_not_awaited()
+    assert notice.await_count == int(state != "full")

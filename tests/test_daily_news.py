@@ -85,7 +85,7 @@ def test_gen_intro_injects_date_and_weekday(monkeypatch):
 
     assert intro == "早安，新的一天"
     assert dn._today() in captured["system"]
-    assert dn._cn_weekday(dt.date.today()) in captured["system"]
+    assert dn._cn_weekday(dt.date.fromisoformat(dn._today())) in captured["system"]
     assert "<untrusted_data>" in captured["prompt"]
 
 
@@ -149,7 +149,7 @@ def _patch_retry_env(monkeypatch, push_result):
 
     scheduled = []
 
-    async def fake_push(force=False):
+    async def fake_push(force=False, *, expected_day=None):
         return push_result
 
     monkeypatch.setattr(dn, "_push_news", fake_push)
@@ -163,12 +163,12 @@ def _patch_retry_env(monkeypatch, push_result):
 def test_auto_push_retries_when_all_failed(monkeypatch):
     dn, scheduled = _patch_retry_env(monkeypatch, (0, 2, "新闻源全都失败了"))
     asyncio.run(dn._auto_push())
-    assert scheduled == [([1], "daily_news_retry")]
+    assert scheduled == [([1, dn._today()], "daily_news_retry")]
 
 
 def test_auto_push_stops_at_retry_cap(monkeypatch):
     dn, scheduled = _patch_retry_env(monkeypatch, (0, 2, "新闻源全都失败了"))
-    asyncio.run(dn._auto_push(retries=dn.PUSH_RETRIES))
+    asyncio.run(dn._auto_push(retries=daily_delivery.PUSH_RETRIES))
     assert scheduled == []
 
 

@@ -10,6 +10,7 @@ import logging
 from nonebot import on_message
 from nonebot.adapters import Bot
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
+from nonebot.adapters.onebot.v11.exception import ActionFailed
 
 from src.shared import llm
 from src.shared.config import plugin_config
@@ -18,6 +19,7 @@ from src.shared.storage import group_plugin_enabled
 from src.shared.utils import (
     clip,
     group_allowed,
+    has_command_prefix,
     looks_suspicious,
     sanitize_bot_output,
     send_notice,
@@ -45,14 +47,14 @@ SUSPECT_SYSTEM_EXTRA = (
 
 
 async def _has_forward(event: MessageEvent) -> bool:
-    if not group_allowed(event):
+    if not group_allowed(event) or has_command_prefix(event.get_plaintext()):
         return False
     if isinstance(event, GroupMessageEvent) and not group_plugin_enabled(event, "forward_parser"):
         return False
     return any(seg.type == "forward" for seg in event.message)
 
 
-# priority=9：在 chat(5) 之后、link_parser(10) 之前
+# priority=9：在 link_parser(10) 和聊天兜底之前
 forward_matcher = on_message(rule=_has_forward, priority=9, block=True)
 
 
@@ -64,12 +66,16 @@ def _node_segments(node: dict) -> list | None:
     """
     if not isinstance(node, dict):
         return None
+    if isinstance(node.get("content"), str):
+        return [node["content"]]
     if isinstance(node.get("content"), list):
         return node["content"]
     if isinstance(node.get("message"), list):
         return node["message"]
     inner = node.get("data")
     if isinstance(inner, dict):
+        if isinstance(inner.get("content"), str):
+            return [inner["content"]]
         if isinstance(inner.get("content"), list):
             return inner["content"]
         if isinstance(inner.get("message"), list):
@@ -141,10 +147,22 @@ async def handle_forward(event: MessageEvent, bot: Bot):
 
     await send_notice(forward_matcher, event, "⏳ 正在读这条转发…")
     try:
-        resp = await bot.call_api("get_forward_msg", message_id=event.message_id)
-        nodes = resp if isinstance(resp, list) else (resp.get("messages") or resp.get("data") or [])
-        if isinstance(nodes, dict):  # 某些实现把列表再包一层 data.messages
-            nodes = nodes.get("messages") or []
+        forward_id = next(
+            (s.data["id"] for s in event.message if s.type == "forward" and s.data.get("id")),
+            None,
+        )
+        if forward_id:
+            try:
+                resp = await bot.call_api("get_forward_msg", id=str(forward_id))
+            except ActionFailed:
+                resp = await bot.call_api("get_forward_msg", message_id=event.message_id)
+        else:
+            resp = await bot.call_api("get_forward_msg", message_id=event.message_id)
+        nodes = resp
+        for _ in range(2):
+            if not isinstance(nodes, dict):
+                break
+            nodes = nodes.get("message") or nodes.get("messages") or nodes.get("data") or []
         transcript = extract_transcript(nodes)
     except Exception as e:
         logger.warning("转发消息拉取失败: %s", e)

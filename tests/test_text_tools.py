@@ -58,3 +58,11 @@ def test_split_message_by_lines():
 def test_split_message_single_huge_line():
     parts = split_message("A" * 250, 100)
     assert [len(p) for p in parts] == [100, 100, 50]
+
+
+def test_split_mixed_lines_preserves_exact_order():
+    for text in ("甲\n123456789", "标题\n" + "测试" * 300 + "\n结尾", "1\n\n\n2\r\n3"):
+        for limit in (1, 2, 5, 20):
+            parts = split_message(text, limit)
+            assert "".join(parts) == text
+            assert all(0 < len(p) <= limit for p in parts)

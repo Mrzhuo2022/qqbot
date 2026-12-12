@@ -346,7 +346,7 @@ def test_push_daily_sends_to_users(monkeypatch):
 def _patch_retry_env(monkeypatch, push_result):
     scheduled = []
 
-    async def fake_push(force=False):
+    async def fake_push(force=False, *, expected_day=None):
         return push_result
 
     monkeypatch.setattr(hd, "_push_daily", fake_push)
@@ -360,12 +360,12 @@ def _patch_retry_env(monkeypatch, push_result):
 def test_auto_push_retries_when_all_failed(monkeypatch):
     scheduled = _patch_retry_env(monkeypatch, (0, 2, "HN 日报读不到"))
     asyncio.run(hd._auto_push())
-    assert scheduled == [([1], "hndaily_retry")]
+    assert scheduled == [([1, hd._today_cn()], "hndaily_retry")]
 
 
 def test_auto_push_stops_at_retry_cap(monkeypatch):
     scheduled = _patch_retry_env(monkeypatch, (0, 2, "HN 日报读不到"))
-    asyncio.run(hd._auto_push(retries=hd.PUSH_RETRIES))
+    asyncio.run(hd._auto_push(retries=daily_delivery.PUSH_RETRIES))
     assert scheduled == []
 
 

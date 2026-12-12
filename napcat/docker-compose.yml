@@ -15,8 +15,8 @@ services:
       # 将 UID 和 GID 设置为你当前登录的用户，避免权限问题
       - NAPCAT_UID=1000
       - NAPCAT_GID=1000
-      # WebUI 登录令牌，建议修改为一个强密码
-      - WEBUI_TOKEN=your_strong_token_here
+      # 独立的 WebUI 登录令牌，从环境变量或同目录 .env 读取
+      - WEBUI_TOKEN=${WEBUI_TOKEN:?请通过环境变量或 napcat/.env 配置 WebUI 令牌}
     volumes:
       # 持久化 QQ 登录信息
       - ./data/QQ:/app/.config/QQ

@@ -211,7 +211,8 @@ def _read_group_lines(group_id: int, now: datetime) -> list[GroupLine]:
 
 
 def load_group_lines(
-    group_id: int, *, since_ts: int | None = None, exclude_message_id: int | None = None,
+    group_id: int, *, since_ts: int | None = None, until_ts: int | None = None,
+    exclude_message_id: int | None = None,
 ) -> list[str]:
     with _lock:
         lines = _read_group_lines(group_id, datetime.now())
@@ -219,6 +220,7 @@ def load_group_lines(
             line["text"]
             for line in lines
             if (since_ts is None or line["timestamp"] >= since_ts)
+            and (until_ts is None or line["timestamp"] < until_ts)
             and (exclude_message_id is None or line.get("message_id") != exclude_message_id)
         ]
 
@@ -233,20 +235,31 @@ def _write_group_lines(group_id: int, updated_at: str, lines: list[GroupLine]) -
 
 
 def append_group_line(group_id: int, line: GroupLine, max_lines: int) -> bool:
-    """读、判断过期、追加与写入共用一把锁，清理无法插在读写之间。"""
+    return append_group_batch([(group_id, line)], max_lines)[0]
+
+
+def append_group_batch(batch: list[tuple[int, GroupLine]], max_lines: int) -> list[bool]:
+    """一批事件按接收顺序去重，每群只序列化一次，提交成功后再发布缓存。"""
     with _lock:
         now = datetime.now()
-        previous = _read_group_lines(group_id, now)
-        mid = line["message_id"]
-        if mid is not None and any(item.get("message_id") == mid for item in previous):
-            return False
-        lines = [*previous[-max_lines + 1:], line] if max_lines > 1 else [line]
         updated_at = now.isoformat(timespec="seconds")
-        _write_group_lines(group_id, updated_at, lines)
-        _db().commit()
-        _group_cache[group_id] = (updated_at, lines)
+        changed: dict[int, list[GroupLine]] = {}
+        added = []
+        for gid, line in batch:
+            previous = changed[gid] if gid in changed else _read_group_lines(gid, now)
+            mid = line["message_id"]
+            if mid is not None and any(item.get("message_id") == mid for item in previous):
+                added.append(False)
+                continue
+            changed[gid] = [*previous, line][-max_lines:]
+            added.append(True)
+        with _db():
+            for gid, lines in changed.items():
+                _write_group_lines(gid, updated_at, lines)
+        for gid, lines in changed.items():
+            _group_cache[gid] = (updated_at, lines)
     _maybe_prune()
-    return True
+    return added
 
 
 def forget_group_author(user_id: int) -> int:

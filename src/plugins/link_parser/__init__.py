@@ -33,6 +33,7 @@ from src.shared.utils import (
     domain_matches,
     extract_first_url,
     group_allowed,
+    has_command_prefix,
     looks_suspicious,
     sanitize_bot_output,
     send_notice,
@@ -156,7 +157,7 @@ def _parse_zhihu(page: str, url: str) -> tuple[str, str | None, str, list[str]] 
         clean_author = sanitize_bot_output((author or "").strip()) or None
         return clean_title, clean_author, _strip_html(content_html), _extract_images(content_html, url)
     except Exception:
-        logger.exception("知乎 initialData 解析失败：%s", url)
+        logger.warning("知乎 initialData 解析失败")
         return None
 
 
@@ -164,7 +165,7 @@ async def _has_link(event: MessageEvent) -> bool:
     # 只处理白名单内的知名平台：个人域名/杂站直接不理，连进度提示都不发
     if not plugin_config.link_parser_enabled:
         return False
-    if not group_allowed(event):
+    if not group_allowed(event) or has_command_prefix(event.get_plaintext()):
         return False
     if isinstance(event, GroupMessageEvent) and not group_plugin_enabled(event, "link_parser"):
         return False
@@ -180,8 +181,8 @@ async def _has_link(event: MessageEvent) -> bool:
     return _host_whitelisted(url)
 
 
-# block=False：解析完不拦截消息，给用户自己后续的插件留余地
-link_matcher = on_message(rule=_has_link, priority=10)
+# 已由解析器处理，避免聊天兜底和主动回复重复发送。
+link_matcher = on_message(rule=_has_link, priority=10, block=True)
 
 
 async def _send_images(images: list[str]) -> None:
@@ -192,7 +193,7 @@ async def _send_images(images: list[str]) -> None:
             if image:
                 await link_matcher.send(MessageSegment.image(image[0]))
         except Exception:
-            logger.warning("文章配图发送失败：%s", u)
+            logger.warning("文章配图发送失败")
             return
 
 
@@ -268,7 +269,7 @@ async def handle_link(event: MessageEvent):
         resp = await safe_fetch(url, headers=headers, timeout=20)
         resp.raise_for_status()
     except Exception as e:
-        logger.warning("网页抓取失败 %s: %s", url, e)
+        logger.warning("网页抓取失败：%s", type(e).__name__)
         # 进度提示已经发出去了，失败也得给下文，别烂尾
         await send_reply(
             link_matcher, event,
@@ -294,7 +295,7 @@ async def handle_link(event: MessageEvent):
         _parse_page, page, final_url, bool(ZHIHU_HOST_RE.match(web_host(final_url))),
     )
     if not text or len(text) < ARTICLE_MIN_CHARS:
-        logger.info("正文提取失败或太短，跳过：%s", url)
+        logger.info("正文提取失败或太短，跳过")
         await send_reply(
             link_matcher, event,
             f"❌ {title}\n这个链接没提取到正文（可能需要登录或动态渲染），放弃总结",

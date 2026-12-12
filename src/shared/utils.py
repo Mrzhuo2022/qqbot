@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections.abc import Callable
 
 import nonebot
 from nonebot.adapters.onebot.v11 import (
@@ -13,7 +14,7 @@ from nonebot.adapters.onebot.v11 import (
 
 from src.shared import tts
 from src.shared.config import plugin_config
-from src.shared.storage import group_plugin_enabled
+from src.shared.storage import group_allowed_id, group_plugin_enabled
 
 URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff<>\"']+")
 
@@ -30,10 +31,7 @@ UA_HEADERS = {
 
 def group_allowed(event: MessageEvent) -> bool:
     """群白名单过滤；私聊不受限。"""
-    whitelist = plugin_config.group_whitelist
-    if isinstance(event, GroupMessageEvent) and whitelist:
-        return event.group_id in whitelist
-    return True
+    return not isinstance(event, GroupMessageEvent) or group_allowed_id(event.group_id)
 
 
 def has_command_prefix(text: str) -> bool:
@@ -135,20 +133,23 @@ def split_message(text: str, limit: int) -> list[str]:
     limit = max(1, limit)
     if len(text) <= limit:
         return [text]
-    parts: list[str] = []
-    buf = ""
-    for line in text.splitlines(keepends=True):
-        while len(line) > limit:
-            parts.append(line[:limit])
-            line = line[limit:]
-        if len(buf) + len(line) > limit:
-            parts.append(buf)
-            buf = line
-        else:
-            buf += line
-    if buf.strip():
-        parts.append(buf)
-    return [p for p in parts if p.strip()]
+    parts = []
+    start = 0
+    while start + limit < len(text):
+        end = start + limit
+        newline = text.rfind("\n", start, end)
+        if newline >= start:
+            end = newline + 1
+        parts.append(text[start:end])
+        start = end
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
+
+
+def needs_text(text: str) -> bool:
+    """语音不能取代可复制的链接、命令、编号或代码。"""
+    return bool(URL_RE.search(text) or re.search(r"/\w+|#?\d+|`", text))
 
 
 def quote_message(event: MessageEvent, text: str) -> Message:
@@ -157,7 +158,8 @@ def quote_message(event: MessageEvent, text: str) -> Message:
 
 
 async def send_reply(
-    matcher, event: MessageEvent, text: str, chunk_limit: int, quote: bool = True
+    matcher, event: MessageEvent, text: str, chunk_limit: int, quote: bool = True,
+    *, current: Callable[[], bool] | None = None, force_text: bool = False,
 ) -> None:
     """发送产出文本；超长自动分段，默认带引用回复。
 
@@ -168,18 +170,20 @@ async def send_reply(
     文本在这里统一过净化器剥 CQ 码——命令类插件的所有输出都走这里，
     单点兜住「昵称里藏 [CQ:at,qq=all]」这类注入。净化幂等，重复过无副作用。
     语音模式：本群开了语音回复（/bot on 语音）时，先发一条语音（长产出念开头，
-    完整文字照发；短回复纯语音替代文字）；TTS 失败完整回落纯文字。
+    完整文字照发；普通短回复可仅发语音，链接、编号等保留文字）；TTS 失败完整回落纯文字。
     语音不带引用段（QQ 语音消息挂 reply 发不出去），回应指向靠听内容本身。
     """
     text = sanitize_bot_output(text)
     if not text:
         return
     gid = getattr(event, "group_id", None)
-    if gid is not None and tts.voice_reply_on(gid):
+    if not force_text and gid is not None and tts.voice_reply_on(gid):
         speech = tts.speech_text(text)
         if speech:
             audio = await tts.synthesize(speech)
-            if audio is not None:
+            if current is not None and not current():
+                return
+            if audio is not None and tts.voice_reply_on(gid):
                 try:
                     await matcher.send(MessageSegment.record(audio))
                 except Exception:
@@ -187,12 +191,17 @@ async def send_reply(
                 else:
                     # 短回复：语音已完整表达，不发文字。用完整文本长度判断
                     # （speech_text 已截断，len(speech) 恒小于等于上限，不能用它判）
-                    if len(text) <= max(plugin_config.tts_max_chars, 10):
+                    if len(text) <= max(plugin_config.tts_max_chars, 10) and not needs_text(text):
                         return
-    parts = split_message(text, chunk_limit)
-    await matcher.send(quote_message(event, parts[0]) if quote else MessageSegment.text(parts[0]))
-    for part in parts[1:]:
-        await matcher.send(MessageSegment.text(part))
+    first = True
+    for part in split_message(text, chunk_limit):
+        if current is not None and not current():
+            return
+        if not part.strip():
+            continue
+        msg = quote_message(event, part) if quote and first else MessageSegment.text(part)
+        await matcher.send(msg)
+        first = False
 
 
 async def send_notice(matcher, event: MessageEvent, text: str) -> None:

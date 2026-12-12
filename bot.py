@@ -1,8 +1,10 @@
 import logging
 import os
+import sys
 from pathlib import Path
 
 import nonebot
+from nonebot import log
 from nonebot.adapters.onebot.v11 import Adapter as OneBotV11Adapter
 from nonebot.log import LoguruHandler
 
@@ -16,6 +18,20 @@ logging.basicConfig(level=logging.INFO, handlers=[LoguruHandler()], force=True)
 for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
     logging.getLogger(name).propagate = False
 
+
+def _console_filter(record: dict) -> bool:
+    # NoneBot 在预处理器运行前就会以 SUCCESS 级别打印完整的事件原文。
+    if record["function"] == "handle_event" and record["level"].name == "SUCCESS":
+        return False
+    return log.default_filter(record)
+
+
+log.logger.remove(log.logger_id)
+log.logger_id = log.logger.add(
+    sys.stdout, level=0, diagnose=False, filter=_console_filter, format=log.default_format,
+)
+# HTTPX 默认的 INFO 日志包含完整请求 URL（可能含查询词和签名）。
+logging.getLogger("httpx").setLevel(logging.WARNING)
 nonebot.init()
 
 driver = nonebot.get_driver()
@@ -27,10 +43,17 @@ if not driver.config.host.is_loopback and not onebot_token_configured():
 
 driver.register_adapter(OneBotV11Adapter)
 
-nonebot.load_plugins("src/plugins")
-
-# 依赖 nonebot.init 完成后的配置（E402 在 pyproject 豁免）
+# 先加载共享状态，损坏时只备份一次，避免各插件分别重试。
 from src.shared import chat_store, memory
+
+nonebot.load_plugins("src/plugins")
+if nonebot.get_plugin("chat") is None:
+    raise SystemExit("聊天插件未加载，无法执行群消息白名单过滤，停止启动")
+
+if any(Path("data", name).is_file() for name in ("chat.db", "memory.db")):
+    logging.warning(
+        "检测到旧版 .db 文件，当前只使用 .sqlite3。需要迁移时请停机备份，参阅 README。"
+    )
 
 # 创建当前版本的本地存储，清理过期会话
 chat_store.init()

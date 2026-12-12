@@ -68,7 +68,7 @@ def bili_send_setup(monkeypatch, tmp_path):
     monkeypatch.setattr(plugin_config, "bili_video_keep", False)
     monkeypatch.setattr(plugin_config, "bili_video_silent", True)
 
-    def download(video, directory):
+    async def download(video, directory):
         output = directory / f"{video.bvid}.mp4"
         output.write_bytes(b"video fixture")
         return output
@@ -89,6 +89,7 @@ def test_video_without_ack_does_not_report_failure_or_resend(
     event, video = bili_send_setup
     cached_file = tmp_path / f"{video.bvid}.mp4"
     if cached:
+        monkeypatch.setattr(plugin_config, "bili_video_keep", True)
         cached_file.write_bytes(b"video fixture")
     send = AsyncMock(side_effect=error)
     monkeypatch.setattr(video_parser.video_matcher, "send", send)
@@ -150,7 +151,7 @@ def test_video_actual_download_error_reports_download_failure(monkeypatch, tmp_p
     send = AsyncMock()
     monkeypatch.setattr(video_parser.video_matcher, "send", send)
 
-    def failed_download(video, directory):
+    async def failed_download(video, directory):
         (directory / "video.part").write_bytes(b"partial")
         raise OSError("下载连接断开")
 
@@ -772,3 +773,92 @@ def test_resolve_bvid_non_video_labels(monkeypatch):
         with pytest.raises(NotAVideoLink, match=label) as ei:
             asyncio.run(vp._resolve_bili_video("https://b23.tv/abc123"))
         assert ei.value.content is None
+
+
+def test_download_timeout_reaps_child_and_releases_lock(monkeypatch, tmp_path, bili_send_setup):
+    import sys
+
+    from src.shared import video
+
+    processes = []
+    original = asyncio.create_subprocess_exec
+
+    async def capture(*args, **kwargs):
+        proc = await original(*args, **kwargs)
+        processes.append(proc)
+        return proc
+
+    async def slow_download(*args):
+        await video.run_media_process(sys.executable, "-c", "import time; time.sleep(30)")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    monkeypatch.setattr(video_parser, "_download_bili_video", slow_download)
+    monkeypatch.setattr(plugin_config, "bili_video_timeout", 0.5)
+    send = AsyncMock()
+    monkeypatch.setattr(video_parser.video_matcher, "send", send)
+    asyncio.run(asyncio.wait_for(video_parser._send_video(*bili_send_setup), 10))
+    assert processes and processes[0].returncode is not None
+    assert "超时" in send.await_args.args[0]
+    assert not video_parser._dl_lock.locked()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("keep", [True, False])
+def test_media_keep_policy(monkeypatch, tmp_path, keep):
+    async def download(url, dest, **kwargs):
+        dest.write_bytes(b"video")
+
+    async def send(event, path):
+        assert path.read_bytes() == b"video"
+        return True
+
+    monkeypatch.setattr(plugin_config, "bili_video_keep", keep)
+    monkeypatch.setattr(media_parser, "VIDEO_DIR", tmp_path)
+    monkeypatch.setattr(media_parser, "_dl_limiter", SimpleNamespace(check=lambda _: True))
+    monkeypatch.setattr(media_parser, "download_public_file", download)
+    monkeypatch.setattr(media_parser, "send_notice", AsyncMock())
+    delivered = AsyncMock(side_effect=send)
+    monkeypatch.setattr(media_parser, "_send_video_file", delivered)
+    asyncio.run(media_parser._deliver_video(
+        SimpleNamespace(user_id=3), "douyin", "123", "https://example.test/v", {},
+    ))
+    delivered.assert_awaited_once()
+    assert list(tmp_path.iterdir()) == ([tmp_path / "douyin_123.mp4"] if keep else [])
+
+
+def test_ffmpeg_supports_executable_and_directory(monkeypatch, tmp_path):
+    import os
+    from pathlib import Path
+
+    fake = tmp_path / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    fake.write_bytes(b"fixture")
+    fake.chmod(0o755)
+    for setting in (tmp_path, fake):
+        monkeypatch.setattr(plugin_config, "ffmpeg_path", str(setting))
+        assert Path(media_parser._ffmpeg()).samefile(fake)
+
+
+def test_cache_cleanup_protects_uploads_and_unrelated_files(tmp_path, monkeypatch):
+    import os
+
+    from src.shared import video
+
+    monkeypatch.setattr(plugin_config, "bili_video_keep", True)
+    monkeypatch.setattr(plugin_config, "bili_video_keep_days", 1)
+    monkeypatch.setattr(video, "_unconfirmed", {})
+    pending = tmp_path / "BVabc.mkv"
+    old = tmp_path / "xhs_123.mp4"
+    other = tmp_path / "private.mp4"
+    for path in (pending, old, other):
+        path.write_bytes(b"data")
+        os.utime(path, (1, 1))
+
+    async def send(*args, **kwargs):
+        assert video.cleanup_video_cache(tmp_path) == 1
+        assert pending.exists() and other.exists() and not old.exists()
+        raise asyncio.TimeoutError
+
+    assert video.cached_video(tmp_path / "BVabc.mp4") == pending
+    assert not asyncio.run(video.send_video_file(SimpleNamespace(send=send), pending, 30))
+    assert video.cleanup_video_cache(tmp_path) == 0
+    assert pending.exists() and other.exists()

@@ -29,6 +29,7 @@ def _event(gid=42, mid=1001):
 
 
 def _patch_llm(monkeypatch, reply="哈哈这也太离谱了", ready=True, fail=False):
+    monkeypatch.setattr(plugin_config, "proactive_quiet_start", "")
     captured = {}
 
     async def fake_chat(system, prompt, *args, **kwargs):
@@ -72,7 +73,7 @@ def test_quiet_hours_disabled(monkeypatch):
 def test_cooldown_gate(monkeypatch):
     monkeypatch.setattr(plugin_config, "proactive_cooldown", 600)
     pc._last_speak.clear()
-    assert pc._cooldown_ok(1)
+    assert pc._cooldown_ok(1, now=0)
     pc._last_speak[1] = time.monotonic()
     assert not pc._cooldown_ok(1)
     # 冷却是按群隔离的
@@ -155,3 +156,18 @@ def test_admin_plugin_names_cover_all():
 
     # 中文名表必须覆盖全部插件，/bot status 才能全用中文展示
     assert set(PLUGIN_NAMES) == set(PLUGINS)
+
+
+def test_quiet_period_begins_while_generating(monkeypatch):
+    monkeypatch.setattr(pc, "_quiet_now", lambda: False)
+
+    async def delayed(*_):
+        monkeypatch.setattr(pc, "_quiet_now", lambda: True)
+        return "不应发出"
+
+    monkeypatch.setattr(pc.llm, "llm_ready", lambda: True)
+    monkeypatch.setattr(pc.llm, "llm_chat", delayed)
+    bot = FakeBot()
+    result = asyncio.run(pc.proactive_speak(bot, _event(), ["甲", "乙", "丙"]))
+    assert result == (None, "disabled")
+    assert not bot.sent

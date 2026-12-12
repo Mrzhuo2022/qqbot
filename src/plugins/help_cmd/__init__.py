@@ -45,7 +45,7 @@ def build_help(is_admin: bool) -> str:
     return HELP_TEXT + (ADMIN_TEXT if is_admin else "")
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/help" 被当成聊天内容
+# 优先级 4：抢在 chat(12) 之前，避免 "/help" 被当成聊天内容
 help_cmd = on_command(
     "help", aliases={"帮助"}, priority=4, block=True
 )

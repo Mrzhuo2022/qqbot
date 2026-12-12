@@ -131,7 +131,7 @@ def format_card(geo: dict, data: dict) -> str:
     return clip("\n".join(lines), plugin_config.reply_max_chars)
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/weather" 被当成聊天内容
+# 优先级 4：抢在 chat(12) 之前，避免 "/weather" 被当成聊天内容
 weather_cmd = on_command(
     "weather", aliases={"天气"}, rule=group_plugin_allowed("weather"), priority=4, block=True
 )

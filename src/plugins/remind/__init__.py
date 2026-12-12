@@ -14,7 +14,7 @@ import datetime as dt
 import logging
 import re
 
-from nonebot import get_bot, on_command, require
+from nonebot import get_bot, get_driver, on_command, require
 from nonebot.adapters.onebot.v11 import (
     GroupMessageEvent,
     Message,
@@ -26,7 +26,7 @@ from nonebot.params import CommandArg
 require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
 
-from src.shared.storage import get_setting, set_setting
+from src.shared.storage import get_setting, group_plugin_enabled_id, set_setting
 from src.shared.utils import group_plugin_allowed, sanitize_bot_output
 
 logger = logging.getLogger("remind")
@@ -86,13 +86,31 @@ def parse_duration(spec: str) -> int | None:
 
 # ── 存储：settings.json 里的一个 list ───────────────────
 
+def _is_record(record) -> bool:
+    return (
+        isinstance(record, dict)
+        and type(record.get("id")) is int
+        and type(record.get("uid")) is int
+        and (record.get("gid") is None or type(record["gid"]) is int)
+        and type(record.get("retries", 0)) is int
+        and isinstance(record.get("due"), str)
+        and isinstance(record.get("text"), str)
+    )
+
+
 def _load() -> list[dict]:
     data = get_setting(STORE_KEY, [])
-    return [r.copy() for r in data if isinstance(r, dict) and "id" in r] if isinstance(data, list) else []
+    if not isinstance(data, list):
+        raise ValueError("提醒账本损坏，拒绝覆盖")
+    return [r.copy() for r in data if _is_record(r)]
 
 
 def _save(reminders: list[dict]) -> None:
-    set_setting(STORE_KEY, reminders)
+    original = get_setting(STORE_KEY, [])
+    if not isinstance(original, list):
+        raise ValueError("提醒账本损坏，拒绝覆盖")
+    unknown = [r for r in original if not _is_record(r)]
+    set_setting(STORE_KEY, [*reminders, *unknown])
 
 
 def _job_id(rid: int) -> str:
@@ -106,7 +124,8 @@ def _now() -> dt.datetime:
 def _due(value: str) -> dt.datetime:
     due = dt.datetime.fromisoformat(value)
     if due.utcoffset() is None:
-        raise ValueError("提醒时间必须包含时区")
+        # 上一版写入的是部署机器本地时间。astimezone 会按该日的本机时区转换。
+        due = due.astimezone()
     return due.astimezone(scheduler.timezone)
 
 
@@ -119,6 +138,10 @@ async def _fire(rid: int) -> None:
         reminders = _load()
         rec = next((r for r in reminders if r["id"] == rid), None)
         if rec is None:
+            return
+        if rec.get("gid") and not group_plugin_enabled_id(rec["gid"], "remind"):
+            logger.info("提醒 %s 的目标群已停用提醒，取消发送", rid)
+            _save([r for r in reminders if r["id"] != rid])
             return
         sent = False
         try:
@@ -151,32 +174,40 @@ async def _fire(rid: int) -> None:
     )
 
 
+@get_driver().on_startup
+async def _restore_reminders() -> None:
+    _reschedule_all()
+
+
 def _reschedule_all() -> None:
-    """启动时把没响的提醒重新挂上调度器；停机太久的过期提醒直接丢弃。"""
-    reminders = _load()
+    """仅启动时恢复。保留未知格式，避免升级时无意删除尚未到期的记录。"""
+    reminders = get_setting(STORE_KEY, [])
+    if not isinstance(reminders, list):
+        raise ValueError("reminders 必须为数组，请检查 settings.json")
     now = _now()
     alive = []
     for rec in reminders:
         try:
+            if not _is_record(rec):
+                raise ValueError("提醒字段无效")
             due = _due(str(rec.get("due", "")))
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
+            logger.warning("发现无法识别的提醒，已保留原始记录，跳过调度")
+            alive.append(rec)
             continue
         if due < now - STALE_AFTER:
             continue
-        alive.append(rec)
+        alive.append({**rec, "due": due.isoformat()})
         scheduler.add_job(
             _fire, "date", run_date=max(due, now + dt.timedelta(seconds=5)),
             args=[rec["id"]], id=_job_id(rec["id"]), replace_existing=True,
+            misfire_grace_time=int(STALE_AFTER.total_seconds()),
         )
-    if len(alive) != len(reminders):
-        logger.info("丢弃 %d 条过期/损坏的提醒", len(reminders) - len(alive))
-        _save(alive)
+    if alive != reminders:
+        set_setting(STORE_KEY, alive)
 
 
-_reschedule_all()
-
-
-# 优先级 4：抢在 chat(5) 之前，避免 "/remind" 被当成聊天内容
+# 优先级 4：抢在 chat(12) 之前，避免 "/remind" 被当成聊天内容
 remind_cmd = on_command(
     "remind", aliases={"提醒"}, rule=group_plugin_allowed("remind"), priority=4, block=True
 )
@@ -189,7 +220,7 @@ def _format_list(reminders: list[dict], uid: int) -> str:
             continue
         try:
             due = _due(str(record.get("due", "")))
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             due = None
         mine.append((due, record))
     if not mine:
@@ -257,7 +288,8 @@ async def handle_remind(event: MessageEvent, args: Message = CommandArg()):
                 f"你已经排了 {MAX_PER_USER} 条提醒，先 /remind cancel 掉几个再来"
             )
 
-        rid = int(get_setting("remind:next_id", 1))
+        highest = max((r["id"] for r in reminders), default=0)
+        rid = max(int(get_setting("remind:next_id", 1)), highest + 1)
         set_setting("remind:next_id", rid + 1)
         due = _now() + dt.timedelta(seconds=secs)
         rec = {

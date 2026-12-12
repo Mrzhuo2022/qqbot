@@ -119,8 +119,8 @@ async def synthesize(text: str) -> bytes | None:
             )
             return _pad_silence(resp.content)
         except Exception as e:
-            logger.warning("TTS 最小参数重试仍失败: %s", e)
+            logger.warning("TTS 最小参数重试仍失败: %s", type(e).__name__)
             return None
     except Exception as e:
-        logger.warning("TTS 合成失败: %s", e)
+        logger.warning("TTS 合成失败: %s", type(e).__name__)
         return None

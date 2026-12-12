@@ -26,6 +26,7 @@ from src.shared.utils import (
     clip,
     group_allowed,
     has_command_prefix,
+    needs_text,
     parse_hhmm,
     sanitize_one_line,
     spawn,
@@ -74,7 +75,8 @@ def _quiet_now(now: dt.time | None = None) -> bool:
 
 def _cooldown_ok(group_id: int, now: float | None = None) -> bool:
     now = time.monotonic() if now is None else now
-    return now - _last_speak.get(group_id, 0.0) >= plugin_config.proactive_cooldown
+    last = _last_speak.get(group_id)
+    return last is None or now - last >= plugin_config.proactive_cooldown
 
 
 def _pick_reply(raw: str) -> str | None:
@@ -143,19 +145,29 @@ async def proactive_speak(
             PROACTIVE_SYSTEM, wrap_untrusted("\n".join(lines), 4000)
         )
     except Exception as e:
-        logger.warning("群 %s 主动回复评估失败: %s", event.group_id, e)
+        logger.warning("群 %s 主动回复评估失败: %s", event.group_id, type(e).__name__)
         return None, "error"
     text = _pick_reply(raw)
     if text is None:
         return None, "skip"
     # 语音模式：转成语音发送；语音挂不了引用段，裸语音发出
+    def allowed() -> bool:
+        return (
+            plugin_config.proactive_enabled and not _quiet_now()
+            and group_allowed(event) and group_plugin_enabled(event, "proactive")
+        )
+
+    if not allowed():
+        return None, "disabled"
     as_voice = False
-    if tts.voice_reply_on(event.group_id):
+    if tts.voice_reply_on(event.group_id) and not needs_text(text):
         speech = tts.speech_text(text)
         if speech:
             audio = await tts.synthesize(speech)
             if audio is not None:
-                as_voice = True
+                as_voice = tts.voice_reply_on(event.group_id)
+    if not allowed():
+        return None, "disabled"
     try:
         await bot.call_api(
             "send_group_msg",
@@ -171,6 +183,8 @@ async def proactive_speak(
             logger.exception("群 %s 主动回复发送失败", event.group_id)
             return None, "send"
         # 语音消息发不出去（协议端不支持等），回落文字再试一次
+        if not allowed():
+            return None, "disabled"
         try:
             await bot.call_api(
                 "send_group_msg",
@@ -182,5 +196,5 @@ async def proactive_speak(
             return None, "send"
     # 自己说的话也记进群上下文：后续对话和主动回复都知道 bot 刚说过什么
     group_context.append(event.group_id, "我", text)
-    logger.info("群 %s 主动回复：%s", event.group_id, text[:50])
+    logger.info("群 %s 主动回复已发送", event.group_id)
     return text, "ok"

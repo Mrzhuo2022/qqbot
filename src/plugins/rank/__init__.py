@@ -69,7 +69,7 @@ def format_rank(rows: list[dict], total: int, days: int) -> str:
     return "\n".join(lines)
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/rank" 被当成聊天内容
+# 优先级 4：抢在 chat(12) 之前，避免 "/rank" 被当成聊天内容
 rank_cmd = on_command(
     "rank", aliases={"排行"}, rule=group_plugin_allowed("rank"), priority=4, block=True
 )

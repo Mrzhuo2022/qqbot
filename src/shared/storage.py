@@ -8,14 +8,14 @@
 """
 
 import json
-import logging
+import shutil
+import time
 from pathlib import Path
+from typing import NoReturn
 
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 
 from src.shared.config import plugin_config
-
-logger = logging.getLogger("storage")
 
 DATA_DIR = Path("data")
 
@@ -24,16 +24,25 @@ class JsonStore:
     def __init__(self, path: Path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.exists():
-            try:
-                self._data = json.loads(self.path.read_text("utf-8"))
-                if not isinstance(self._data, dict):
-                    raise ValueError("状态文件的根节点必须是对象")
-            except Exception:
-                logger.exception("状态文件损坏，重新创建：%s", self.path)
-                self._data = {}
-        else:
+        try:
+            raw = self.path.read_text("utf-8")
+        except FileNotFoundError:
             self._data = {}
+            return
+        except UnicodeDecodeError as exc:
+            self._reject_corrupt(exc)
+        # 其他 I/O 错误直接上抛，不能把不可读的账本当成空账本。
+        try:
+            self._data = json.loads(raw)
+            if not isinstance(self._data, dict):
+                raise ValueError("状态文件的根节点必须是对象")
+        except (ValueError, RecursionError) as exc:
+            self._reject_corrupt(exc)
+
+    def _reject_corrupt(self, exc: Exception) -> NoReturn:
+        backup = self.path.with_name(f"{self.path.name}.{time.time_ns()}.corrupt")
+        shutil.copyfile(self.path, backup)
+        raise ValueError(f"状态文件损坏，已保留原件及备份 {backup}，请修复后启动") from exc
 
     @property
     def data(self) -> dict:
@@ -94,8 +103,14 @@ PLUGINS = (
 )
 
 
+def group_allowed_id(group_id: int) -> bool:
+    return not plugin_config.group_whitelist or group_id in plugin_config.group_whitelist
+
+
 def group_plugin_enabled_id(group_id: int, plugin: str) -> bool:
     """/bot off|on 的手动开关优先；没有手动设置时看 .env 的 group_plugin_off。"""
+    if not group_allowed_id(group_id):
+        return False
     override = group_plugin_override_id(group_id, plugin)
     if override is not None:
         return override

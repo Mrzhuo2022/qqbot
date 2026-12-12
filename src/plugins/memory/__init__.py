@@ -6,7 +6,7 @@ from nonebot import on_command
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, Message, MessageEvent
 from nonebot.params import CommandArg
 
-from src.shared import llm, memory
+from src.shared import group_context, llm, memory
 from src.shared.config import plugin_config
 from src.shared.utils import send_reply
 
@@ -44,6 +44,7 @@ forget_cmd = on_command("forget", priority=4, block=True)
 @forget_cmd.handle()
 async def handle_forget(event: MessageEvent):
     """完整清除：事实 + 成员档案 + 活跃统计 + 和我的全部对话历史。"""
+    await group_context.flush()
     m = await asyncio.to_thread(memory.forget_user, event.user_id)
     sessions, group_lines = llm.forget_user_history(event.user_id)
     total = m["facts"] + m["member"] + m["activity"] + sessions + group_lines

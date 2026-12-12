@@ -51,11 +51,12 @@ async def fetch_group_lines(
     count: int,
     since_ts: int | None = None,
     exclude_message_id=None,
+    until_ts: int | None = None,
 ) -> list[str] | None:
     """拉群最近消息整理成「谁：内容」行（旧→新）。
 
     过滤 bot 自己的消息、以命令前缀开头的消息和空消息，媒体段记占位标签；
-    since_ts 不为 None 时只保留该 Unix 时间戳之后的消息（按天过滤用）。
+    可选时间范围为 [since_ts, until_ts)，按 Unix 秒时间戳过滤。
     接口调用失败返回 None、当天确实没消息返回 []——调用方据此决定
     是否回退本地缓冲。
     """
@@ -66,10 +67,19 @@ async def fetch_group_lines(
         return None
     lines = []
     for m in resp.get("messages") or []:
-        if not isinstance(m, dict) or m.get("message_id") == exclude_message_id:
+        if not isinstance(m, dict):
             continue
-        if since_ts is not None and int(m.get("time") or 0) < since_ts:
+        if exclude_message_id is not None and m.get("message_id") == exclude_message_id:
             continue
+        if since_ts is not None or until_ts is not None:
+            try:
+                timestamp = int(m.get("time") or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if since_ts is not None and timestamp < since_ts:
+                continue
+            if until_ts is not None and timestamp >= until_ts:
+                continue
         sender = m.get("sender") or {}
         if str(sender.get("user_id")) == str(self_id):
             continue

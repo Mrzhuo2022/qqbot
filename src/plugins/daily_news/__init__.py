@@ -23,14 +23,13 @@ from nonebot_plugin_apscheduler import scheduler
 from src.shared import llm
 from src.shared.cache import TTLCache
 from src.shared.config import plugin_config
-from src.shared.daily_delivery import DailyDelivery, push_targets
+from src.shared.daily_delivery import DailyDelivery, push_targets, register_daily, run_scheduled
 from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
     UA_HEADERS,
     clip,
     group_plugin_allowed,
     is_superuser,
-    parse_hhmm,
     sanitize_bot_output,
     send_notice,
     send_reply,
@@ -57,7 +56,7 @@ INTRO_SYSTEM = (
 
 
 def _today() -> str:
-    return dt.date.today().isoformat()
+    return dt.datetime.now(scheduler.timezone).date().isoformat()
 
 
 def _cn_weekday(day: dt.date) -> str:
@@ -101,11 +100,12 @@ async def _fetch_news() -> tuple[str, list[str], str] | None:
         for url in sources:
             try:
                 resp = await client.get(url)
+                resp.raise_for_status()
                 result = _extract_items(resp.json())
-                if result:
+                if result and result[0] == _today():
                     return result
             except Exception as e:
-                logger.warning("新闻源失败 %s: %s", url, e)
+                logger.warning("新闻源失败：%s", type(e).__name__)
     return None
 
 
@@ -114,7 +114,7 @@ async def _gen_intro(items: list[str]) -> str:
         return ""
     try:
         system = INTRO_SYSTEM.format(
-            date=_today(), weekday=_cn_weekday(dt.date.today())
+            date=_today(), weekday=_cn_weekday(dt.date.fromisoformat(_today()))
         )
         return await llm.llm_chat(system, wrap_untrusted("\n".join(items), 3000))
     except Exception:
@@ -122,14 +122,24 @@ async def _gen_intro(items: list[str]) -> str:
         return ""
 
 
+_build_lock = asyncio.Lock()
+
+
 async def build_digest() -> str | None:
-    cached = _digest_cache.get("digest")
+    async with _build_lock:
+        return await _build_for_day(_today())
+
+
+async def _build_for_day(day: str) -> str | None:
+    cached = _digest_cache.get(day)
     if cached is not None:
         return cached
     fetched = await _fetch_news()
     if fetched is None:
         return None
     date_str, items, quote = fetched
+    if date_str != day:
+        return None
     intro = await _gen_intro(items)
     if not intro:
         intro = quote
@@ -138,11 +148,11 @@ async def build_digest() -> str | None:
         lines += ["", intro]
     lines += ["", *(f"{i}. {t}" for i, t in enumerate(items, 1))]
     digest = clip(sanitize_bot_output("\n".join(lines)), plugin_config.reply_max_chars)
-    _digest_cache.set("digest", digest)
+    _digest_cache.set(day, digest)
     return digest
 
 
-async def _push_news(force: bool = False) -> tuple[int, int, str]:
+async def _push_news(force: bool = False, *, expected_day: str | None = None) -> tuple[int, int, str]:
     """返回 (本次送达数, 待重试数, 描述)。无待处理目标时送达数为 -1。"""
     targets = push_targets(
         g
@@ -152,7 +162,10 @@ async def _push_news(force: bool = False) -> tuple[int, int, str]:
     if not targets:
         return -1, 0, "没有推送目标：请配置 daily_news_groups 或 group_whitelist"
     async with _delivery.lock:
-        date = _today()
+        day = expected_day or _today()
+        if day != _today():
+            return -1, 0, "补发已跨日，停止发送"
+        date = day
         pending = _delivery.pending(date, targets, force=force)
         if not pending:
             return -1, 0, "今天已经推送过了"
@@ -165,7 +178,11 @@ async def _push_news(force: bool = False) -> tuple[int, int, str]:
             return 0, len(pending), "没有已连接的 QQ，推送失败"
         ok = 0
         for target in pending:
+            if day != _today():
+                break
             _, gid = target
+            if not group_plugin_enabled_id(gid, "news"):
+                continue
             try:
                 await bot.call_api("send_group_msg", group_id=gid, message=digest)
             except Exception:
@@ -182,46 +199,21 @@ async def push_news(force: bool = False) -> str:
 
 
 # 定时推送失败时每 30 分钟补发未送达目标，最多 3 次
-PUSH_RETRIES = 3
-RETRY_DELAY_MIN = 30
 
 
-async def _auto_push(retries: int = 0) -> None:
-    _, failed, msg = await _push_news()
-    logger.info("定时新闻推送：%s", msg)
-    if failed and retries < PUSH_RETRIES:
-        run_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=RETRY_DELAY_MIN)
-        scheduler.add_job(
-            _auto_push, "date", run_date=run_at, args=[retries + 1],
-            id="daily_news_retry", replace_existing=True,
-        )
-        logger.info("%d 个群待补发，%d 分钟后重试（第 %d/%d 次）",
-                    failed, RETRY_DELAY_MIN, retries + 1, PUSH_RETRIES)
+async def _auto_push(retries: int = 0, report_day: str | None = None) -> None:
+    await run_scheduled(
+        scheduler, "daily_news_retry", _auto_push, _push_news, _today, retries, report_day,
+    )
 
 
 def _register_job() -> None:
-    parsed = parse_hhmm(plugin_config.daily_news_time)
-    if parsed is None:
-        if plugin_config.daily_news_time.strip():
-            logger.error("daily_news_time 应为 HH:MM 格式，定时推送未启用")
-        return
-    hh, mm = parsed
-    scheduler.add_job(
-        _auto_push,
-        "cron",
-        hour=hh,
-        minute=mm,
-        id="daily_news",
-        replace_existing=True,
-        misfire_grace_time=3600,
-    )
-    logger.info("定时新闻已注册：每天 %02d:%02d", hh, mm)
+    register_daily(scheduler, plugin_config.daily_news_time, "daily_news", _auto_push)
 
 
 _register_job()
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/news" 被当成聊天内容
 news_cmd = on_command("news", rule=group_plugin_allowed("news"), priority=4, block=True)
 
 
@@ -237,6 +229,6 @@ async def handle_news(event: MessageEvent, args: Message = CommandArg()):
     await send_notice(news_cmd, event, "⏳ 正在拿今日新闻…")
     digest = await build_digest()
     if digest is None:
-        await news_cmd.finish("新闻源今天全挂了，稍后再试试吧")
+        await news_cmd.finish("暂时没有取到今天的新闻，稍后再试试吧")
     await send_reply(news_cmd, event, digest, plugin_config.reply_chunk_chars, quote=False)
     await news_cmd.finish()

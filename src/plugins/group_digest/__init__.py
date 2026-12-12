@@ -23,14 +23,13 @@ from nonebot_plugin_apscheduler import scheduler
 
 from src.shared import group_context, history, llm
 from src.shared.config import plugin_config
-from src.shared.daily_delivery import DailyDelivery, push_targets
+from src.shared.daily_delivery import DailyDelivery, push_targets, register_daily, run_scheduled
 from src.shared.rate_limit import RateLimiter
 from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
     clip,
     group_plugin_allowed,
     is_superuser,
-    parse_hhmm,
     send_notice,
     send_reply,
     wrap_untrusted,
@@ -59,40 +58,46 @@ REASON_TEXT = {
 
 
 def _today() -> str:
-    return dt.date.today().isoformat()
+    return dt.datetime.now(scheduler.timezone).date().isoformat()
 
 
 def _cn_weekday(day: dt.date) -> str:
     return "周" + "一二三四五六日"[day.weekday()]
 
 
-def _today_start_ts() -> int:
-    return int(dt.datetime.combine(dt.date.today(), dt.time.min).timestamp())
+def _day_bounds(day: str) -> tuple[int, int]:
+    date = dt.date.fromisoformat(day)
+    start = dt.datetime.combine(date, dt.time.min, tzinfo=scheduler.timezone)
+    end = start + dt.timedelta(days=1)
+    return int(start.timestamp()), int(end.timestamp())
 
 
-async def _collect_today(bot: Bot, group_id: int) -> list[str] | None:
-    """今天的群消息（旧→新）；QQ 侧拉取失败返回 None（调用方可回退缓冲）。"""
-    since_ts = _today_start_ts()
+async def _collect_today(bot: Bot, group_id: int, day: str) -> list[str]:
+    """只取指定日期的群消息（旧→新）；QQ 拉取失败回退本地缓冲。"""
+    since_ts, until_ts = _day_bounds(day)
     lines = await history.fetch_group_lines(
         bot,
         group_id,
         bot.self_id,
         plugin_config.digest_max_messages,
-        since_ts=since_ts,
+        since_ts=since_ts, until_ts=until_ts,
     )
     if lines is not None:
         return lines
-    return group_context.recent(group_id, plugin_config.digest_max_messages, since_ts=since_ts)
+    return group_context.recent(
+        group_id, plugin_config.digest_max_messages, since_ts=since_ts, until_ts=until_ts,
+    )
 
 
-async def build_digest(bot: Bot, group_id: int) -> tuple[str | None, str]:
+async def build_digest(bot: Bot, group_id: int, *, day: str | None = None) -> tuple[str | None, str]:
     """生成一个群的今日晚报，返回 (晚报文本, 状态)；文本为 None 时状态说明原因。"""
-    lines = await _collect_today(bot, group_id)
+    day = day or _today()
+    lines = await _collect_today(bot, group_id, day)
     if len(lines) < plugin_config.digest_min_messages:
         return None, "quiet"
     if not llm.llm_ready():
         return None, "llm"
-    header = f"🌙 群聊晚报 · {_today()} {_cn_weekday(dt.date.today())}"
+    header = f"🌙 群聊晚报 · {day} {_cn_weekday(dt.date.fromisoformat(day))}"
     try:
         body = await llm.llm_chat(DIGEST_SYSTEM, wrap_untrusted("\n".join(lines), 12000))
     except Exception as e:
@@ -101,7 +106,7 @@ async def build_digest(bot: Bot, group_id: int) -> tuple[str | None, str]:
     return clip(f"{header}\n\n{body}", plugin_config.reply_max_chars), "ok"
 
 
-async def _push_digest(force: bool = False) -> tuple[int, int, str]:
+async def _push_digest(force: bool = False, *, expected_day: str | None = None) -> tuple[int, int, str]:
     """推送核心，返回 (送达群数, 失败群数, 描述)；提前退出（已推过/无目标）送达为 -1。
 
     素材不够的安静群算正常跳过不算失败；生成/发送失败才计入失败数，
@@ -115,7 +120,10 @@ async def _push_digest(force: bool = False) -> tuple[int, int, str]:
     if not targets:
         return -1, 0, "没有推送目标：请配置 digest_groups 或 group_whitelist"
     async with _delivery.lock:
-        date = _today()
+        day = expected_day or _today()
+        if day != _today():
+            return -1, 0, "补发已跨日，停止发送"
+        date = day
         pending = _delivery.pending(date, targets, force=force)
         if not pending:
             return -1, 0, "今天已经推过或跳过素材不足的群"
@@ -125,12 +133,20 @@ async def _push_digest(force: bool = False) -> tuple[int, int, str]:
             return 0, len(pending), "没有已连接的 QQ，推送失败"
         ok = quiet = failed = 0
         for target in pending:
+            if day != _today():
+                break
             _, gid = target
+            if not group_plugin_enabled_id(gid, "group_digest"):
+                continue
             try:
-                digest, why = await build_digest(bot, gid)
+                digest, why = await build_digest(bot, gid, day=day)
             except Exception:
                 failed += 1
                 logger.exception("群 %s 晚报生成失败", gid)
+                continue
+            if day != _today():
+                break
+            if not group_plugin_enabled_id(gid, "group_digest"):
                 continue
             if digest is None:
                 if why == "quiet":
@@ -162,46 +178,21 @@ async def push_digest(force: bool = False) -> str:
 
 
 # 定时推送失败时每 30 分钟补发未送达群，最多 3 次
-PUSH_RETRIES = 3
-RETRY_DELAY_MIN = 30
 
 
-async def _auto_digest(retries: int = 0) -> None:
-    _, failed, msg = await _push_digest()
-    logger.info("定时群聊晚报：%s", msg)
-    if failed and retries < PUSH_RETRIES:
-        run_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=RETRY_DELAY_MIN)
-        scheduler.add_job(
-            _auto_digest, "date", run_date=run_at, args=[retries + 1],
-            id="group_digest_retry", replace_existing=True,
-        )
-        logger.info("%d 个群待补发，%d 分钟后重试（第 %d/%d 次）",
-                    failed, RETRY_DELAY_MIN, retries + 1, PUSH_RETRIES)
+async def _auto_digest(retries: int = 0, report_day: str | None = None) -> None:
+    await run_scheduled(
+        scheduler, "group_digest_retry", _auto_digest, _push_digest, _today, retries, report_day,
+    )
 
 
 def _register_job() -> None:
-    parsed = parse_hhmm(plugin_config.digest_time)
-    if parsed is None:
-        if plugin_config.digest_time.strip():
-            logger.error("digest_time 应为 HH:MM 格式，定时晚报未启用")
-        return
-    hh, mm = parsed
-    scheduler.add_job(
-        _auto_digest,
-        "cron",
-        hour=hh,
-        minute=mm,
-        id="group_digest",
-        replace_existing=True,
-        misfire_grace_time=3600,
-    )
-    logger.info("定时群聊晚报已注册：每天 %02d:%02d", hh, mm)
+    register_daily(scheduler, plugin_config.digest_time, "group_digest", _auto_digest)
 
 
 _register_job()
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/digest" 被当成聊天内容
 digest_cmd = on_command(
     "digest", aliases={"晚报"}, rule=group_plugin_allowed("group_digest"), priority=4, block=True
 )

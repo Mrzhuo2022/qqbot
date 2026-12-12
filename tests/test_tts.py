@@ -93,6 +93,11 @@ def test_send_reply_voice_branch(monkeypatch, tmp_path):
     asyncio.run(send_reply(FakeMatcher(), event, "你好呀", 1000))
     assert len(sent) == 1 and "record" in sent[0] and "[CQ:reply" not in sent[0]
 
+    for copyable in ["来源 https://example.org", "请发送 /reset", "提醒 #23"]:
+        sent.clear()
+        asyncio.run(send_reply(FakeMatcher(), event, copyable, 1000, quote=False))
+        assert "record" in sent[0] and sent[1] == copyable
+
     # 长产出（> tts_max_chars）：一条裸语音 + 完整文字照发
     long_text = "标题\n" + "内容" * 100
     sent.clear()
@@ -211,3 +216,24 @@ def test_voice_reply_on_gated(monkeypatch, tmp_path):
     # 服务没配置 → 全关
     _cfg(monkeypatch, model="")
     assert tts.voice_reply_on(200) is False
+
+
+def test_reset_during_synthesis_suppresses_both_messages(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.shared.utils import send_reply
+
+    current = True
+
+    async def synthesize(_):
+        nonlocal current
+        current = False
+        return b"voice"
+
+    monkeypatch.setattr(tts, "voice_reply_on", lambda _: True)
+    monkeypatch.setattr(tts, "synthesize", synthesize)
+    matcher = AsyncMock()
+    asyncio.run(send_reply(
+        matcher, SimpleNamespace(group_id=7), "旧回答 123", 50, quote=False, current=lambda: current,
+    ))
+    matcher.send.assert_not_awaited()

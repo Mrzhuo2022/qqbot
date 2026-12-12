@@ -175,6 +175,7 @@ def test_build_hot_none_on_failure(monkeypatch):
 
 
 def test_build_daily_returns_date_and_text(monkeypatch):
+    monkeypatch.setattr(an, "_today_cn", lambda: "2026-11-08")
     async def ok(path):
         return DAILY_PAYLOAD
 
@@ -194,6 +195,7 @@ def test_build_daily_returns_date_and_text(monkeypatch):
 # ── push_daily：按日报日期去重，只在发出去后记标记 ─────────
 
 def test_push_daily_dedup_by_report_date(monkeypatch):
+    monkeypatch.setattr(an, "_today_cn", lambda: "2026-11-08")
     settings: dict = {"ainews:delivery": {"2026-11-08": ["group_id:111"]}}
     monkeypatch.setattr(daily_delivery, "get_setting", lambda k, default=None: settings.get(k, default))
     monkeypatch.setattr(daily_delivery, "set_setting", lambda k, v: settings.__setitem__(k, v))
@@ -353,7 +355,7 @@ def test_push_daily_mixed_group_and_user_targets(monkeypatch):
 def _patch_retry_env(monkeypatch, push_result):
     scheduled = []
 
-    async def fake_push(force=False):
+    async def fake_push(force=False, *, expected_day=None):
         return push_result
 
     monkeypatch.setattr(an, "_push_daily", fake_push)
@@ -367,12 +369,12 @@ def _patch_retry_env(monkeypatch, push_result):
 def test_auto_push_retries_when_all_failed(monkeypatch):
     scheduled = _patch_retry_env(monkeypatch, (0, 2, "日报源失败了"))
     asyncio.run(an._auto_push())
-    assert scheduled == [([1], "ainews_retry")]
+    assert scheduled == [([1, an._today_cn()], "ainews_retry")]
 
 
 def test_auto_push_stops_at_retry_cap(monkeypatch):
     scheduled = _patch_retry_env(monkeypatch, (0, 2, "日报源失败了"))
-    asyncio.run(an._auto_push(retries=an.PUSH_RETRIES))
+    asyncio.run(an._auto_push(retries=daily_delivery.PUSH_RETRIES))
     assert scheduled == []
 
 

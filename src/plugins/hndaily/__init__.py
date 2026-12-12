@@ -28,16 +28,15 @@ require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
 
 from src.shared.config import plugin_config
-from src.shared.daily_delivery import DailyDelivery, push_targets
+from src.shared.daily_delivery import DailyDelivery, push_targets, register_daily, run_scheduled
 from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
-    clip,
     group_plugin_allowed,
     is_superuser,
-    parse_hhmm,
     sanitize_bot_output,
     send_notice,
     send_reply,
+    split_message,
 )
 
 logger = logging.getLogger("hndaily")
@@ -134,7 +133,6 @@ def _forward_nodes(self_id: str, texts: list[str]) -> list[dict]:
 async def _send_report(bot, event: MessageEvent, texts: list[str]) -> None:
     """命令场景发合并转发；协议端不支持时回落纯文本分段，别烂尾。"""
     is_group = isinstance(event, GroupMessageEvent)
-    fallback = clip("\n\n".join(texts), plugin_config.reply_max_chars)
     try:
         await bot.call_api(
             "send_group_forward_msg" if is_group else "send_private_forward_msg",
@@ -144,11 +142,12 @@ async def _send_report(bot, event: MessageEvent, texts: list[str]) -> None:
     except Exception:
         logger.exception("合并转发发送失败，回落纯文本")
         await send_reply(
-            hndaily_cmd, event, fallback, plugin_config.reply_chunk_chars, quote=False
+            hndaily_cmd, event, "\n\n".join(texts), plugin_config.reply_chunk_chars,
+            quote=False, force_text=True,
         )
 
 
-async def _push_daily(force: bool = False) -> tuple[int, int, str]:
+async def _push_daily(force: bool = False, *, expected_day: str | None = None) -> tuple[int, int, str]:
     """返回 (本次送达数, 待重试数, 描述)。无待处理目标时送达数为 -1。"""
     group_targets = [
         g
@@ -159,12 +158,15 @@ async def _push_daily(force: bool = False) -> tuple[int, int, str]:
     if not targets:
         return -1, 0, "没有推送目标：请配置 hndaily_groups/hndaily_users 或 group_whitelist"
     async with _delivery.lock:
+        day = expected_day or _today_cn()
+        if day != _today_cn():
+            return -1, 0, "补发已跨日，停止发送"
         latest = build_latest()
         if latest is None:
             return 0, len(targets), "HN 日报读不到（文件缺失或格式不对），稍后再试"
         date, texts = latest
         # 定时推送只认今天的报告，生成延迟时等待下次重试。
-        if not force and date != _today_cn():
+        if not force and date != day:
             return 0, len(targets), f"HN 日报还不是今天的（最新 {date}），等 hn-daily 跑完再推"
         pending = _delivery.pending(date, targets, force=force)
         if not pending:
@@ -174,23 +176,37 @@ async def _push_daily(force: bool = False) -> tuple[int, int, str]:
         except Exception:
             return 0, len(pending), "没有已连接的 QQ，推送失败"
         nodes = _forward_nodes(bot.self_id, texts)
-        fallback = clip("\n\n".join(texts), plugin_config.reply_max_chars)
         ok = 0
         for target in pending:
+            if day != _today_cn():
+                break
             field, identifier = target
+            if field == "group_id" and not group_plugin_enabled_id(identifier, "hndaily"):
+                continue
             channel = "group" if field == "group_id" else "private"
+            delivered = False
             try:
                 await bot.call_api(f"send_{channel}_forward_msg", messages=nodes, **{field: identifier})
+                delivered = True
             except Exception:
                 logger.exception("HN 日报转发推送失败，回落纯文本：%s=%s", field, identifier)
                 try:
-                    await bot.call_api(f"send_{channel}_msg", message=fallback, **{field: identifier})
+                    for part in split_message("\n\n".join(texts), plugin_config.reply_chunk_chars):
+                        if day != _today_cn() or (
+                            field == "group_id" and not group_plugin_enabled_id(identifier, "hndaily")
+                        ):
+                            break
+                        if part.strip():
+                            await bot.call_api(
+                                f"send_{channel}_msg", message=part, **{field: identifier},
+                            )
+                    else:
+                        delivered = True
                 except Exception:
                     logger.exception("HN 日报推送失败：%s=%s", field, identifier)
-                    await asyncio.sleep(1)
-                    continue
-            _delivery.complete(date, target)
-            ok += 1
+            if delivered:
+                _delivery.complete(date, target)
+                ok += 1
             await asyncio.sleep(1)
         return ok, len(pending) - ok, f"已推送到 {ok}/{len(pending)} 个目标"
 
@@ -200,46 +216,21 @@ async def push_daily(force: bool = False) -> str:
 
 
 # 定时推送失败时每 30 分钟补发未送达目标，最多 3 次。
-PUSH_RETRIES = 3
-RETRY_DELAY_MIN = 30
 
 
-async def _auto_push(retries: int = 0) -> None:
-    _, failed, msg = await _push_daily()
-    logger.info("HN 日报推送：%s", msg)
-    if failed and retries < PUSH_RETRIES:
-        run_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=RETRY_DELAY_MIN)
-        scheduler.add_job(
-            _auto_push, "date", run_date=run_at, args=[retries + 1],
-            id="hndaily_retry", replace_existing=True,
-        )
-        logger.info("%d 个目标待补发，%d 分钟后重试（第 %d/%d 次）",
-                    failed, RETRY_DELAY_MIN, retries + 1, PUSH_RETRIES)
+async def _auto_push(retries: int = 0, report_day: str | None = None) -> None:
+    await run_scheduled(
+        scheduler, "hndaily_retry", _auto_push, _push_daily, _today_cn, retries, report_day,
+    )
 
 
 def _register_job() -> None:
-    parsed = parse_hhmm(plugin_config.hndaily_time)
-    if parsed is None:
-        if plugin_config.hndaily_time.strip():
-            logger.error("hndaily_time 应为 HH:MM 格式，定时推送未启用")
-        return
-    hh, mm = parsed
-    scheduler.add_job(
-        _auto_push,
-        "cron",
-        hour=hh,
-        minute=mm,
-        id="hndaily_daily",
-        replace_existing=True,
-        misfire_grace_time=3600,
-    )
-    logger.info("HN 日报推送已注册：每天 %02d:%02d", hh, mm)
+    register_daily(scheduler, plugin_config.hndaily_time, "hndaily_daily", _auto_push)
 
 
 _register_job()
 
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/hndaily" 被当成聊天内容
 hndaily_cmd = on_command(
     "hndaily",
     aliases={"hn日报", "HN日报"},
@@ -264,6 +255,6 @@ async def handle_hndaily(event: MessageEvent, bot: Bot, args: Message = CommandA
         await hndaily_cmd.finish("HN 日报还没生成，检查 hn-daily 是否跑过")
     date, texts = latest
     if date != _today_cn():
-        texts[0] = f"（最新一期是 {date}，今天的还没生成）\n\n{texts[0]}"
+        texts[0] = f"（最新一期是 {sanitize_bot_output(date)}，今天的还没生成）\n\n{texts[0]}"
     await _send_report(bot, event, texts)
     await hndaily_cmd.finish()

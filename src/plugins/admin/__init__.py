@@ -11,7 +11,7 @@ from nonebot import on_command
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 
 from src.shared import group_context, llm, memory, tts
-from src.shared.config import plugin_config
+from src.shared.config import fallback_ready, plugin_config
 from src.shared.storage import (
     PLUGINS,
     get_setting,
@@ -81,22 +81,20 @@ async def handle_bot(event: MessageEvent):
     if action == "status":
         lines = [
             f"运行时长：{(time.time() - _STARTED) / 3600:.1f} 小时",
-            f"模型：{plugin_config.llm_model} @ {plugin_config.llm_base_url}",
+            f"模型：{plugin_config.llm_model}",
             f"视觉模型：{plugin_config.llm_vision_model or '（关闭）'}",
             f"生图模型：{plugin_config.image_gen_model or '（关闭）'}",
             f"会话记忆：{llm.history_count()} 个",
         ]
         if plugin_config.tts_model:
             lines.append(
-                f"TTS：{plugin_config.tts_model} @ "
-                f"{plugin_config.tts_api_url or '（官方默认）'}"
+                f"TTS：{plugin_config.tts_model}"
                 f"（{'就绪' if tts.tts_ready() else '配置不完整'}）"
             )
-        if plugin_config.llm_fallback_api_key:
+        if fallback_ready():
             health = "正常" if llm.main_healthy() else f"连续失败 {llm.main_failures()} 次"
             lines.append(
-                f"备用模型：{plugin_config.llm_fallback_model} "
-                f"@ {plugin_config.llm_fallback_base_url or '（官方默认）'}，"
+                f"备用模型：{plugin_config.llm_fallback_model}，"
                 f"主通道：{health}"
             )
         schedules = []
@@ -127,6 +125,7 @@ async def handle_bot(event: MessageEvent):
 
     if action == "clear":
         if isinstance(event, GroupMessageEvent) and arg == "all":
+            await group_context.flush()
             n = llm.clear_group(event.group_id)
             group_context.clear(event.group_id)
             await bot_cmd.finish(f"已清空本群 {n} 个会话记忆和群聊上下文 ✓")
@@ -182,6 +181,7 @@ async def handle_bot(event: MessageEvent):
 
     if action == "forget":
         target = int(arg) if arg else event.user_id
+        await group_context.flush()
         m = await asyncio.to_thread(memory.forget_user, target)
         sessions, group_lines = llm.forget_user_history(target)
         await bot_cmd.finish(

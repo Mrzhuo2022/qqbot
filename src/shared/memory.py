@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS facts (
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL,
     version     INTEGER NOT NULL DEFAULT 1,
+    change_seq  INTEGER NOT NULL DEFAULT 0,
     UNIQUE(user_id, group_id, fact)
 );
 CREATE TABLE IF NOT EXISTS members (
@@ -72,6 +73,9 @@ def init(path: Path | None = None) -> None:
     _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     _conn.execute("PRAGMA journal_mode=WAL")
     _conn.executescript(SCHEMA)
+    if "change_seq" not in {r[1] for r in _conn.execute("PRAGMA table_info(facts)")}:
+        _conn.execute("ALTER TABLE facts ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0")
+    _conn.commit()
 
 
 def _db() -> sqlite3.Connection:
@@ -171,7 +175,7 @@ def get_facts(user_id: int, group_id: int | None = None) -> list[Fact]:
         return [
             Fact(*row) for row in _db().execute(
                 "SELECT id, fact, version FROM facts WHERE user_id=? AND group_id=? "
-                "ORDER BY updated_at DESC, id DESC",
+                "ORDER BY change_seq DESC, updated_at DESC, id DESC",
                 (user_id, _PRIVATE_SCOPE if group_id is None else group_id),
             )
         ]
@@ -200,6 +204,11 @@ def apply_fact_ops(
         if _stale_epoch(user_id, epoch):
             return 0
         now = datetime.now().isoformat(timespec="microseconds")
+        # 在同一作用域的写锁内分配严格递增序号，时钟重复或回拨也不影响淘汰顺序。
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(change_seq), 0) FROM facts WHERE user_id=? AND group_id=?",
+            scope,
+        ).fetchone()[0]
         for old in delete:
             changed += conn.execute(
                 "DELETE FROM facts WHERE user_id=? AND group_id=? AND id=? AND version=?",
@@ -209,12 +218,13 @@ def apply_fact_ops(
             new = sanitize_one_line(new, 60)
             if not new or new == old.text:
                 continue
+            seq += 1
             args = (*scope, old.id, old.version)
             try:
                 changed += conn.execute(
-                    "UPDATE facts SET fact=?, updated_at=?, version=version+1 "
+                    "UPDATE facts SET fact=?, updated_at=?, change_seq=?, version=version+1 "
                     "WHERE user_id=? AND group_id=? AND id=? AND version=?",
-                    (new, now, *args),
+                    (new, now, seq, *args),
                 ).rowcount
             except sqlite3.IntegrityError:
                 # 同范围内已有相同事实，只有原版本仍匹配时才允许合并。
@@ -223,23 +233,25 @@ def apply_fact_ops(
                     args,
                 ).rowcount:
                     conn.execute(
-                        "UPDATE facts SET updated_at=?, version=version+1 "
+                        "UPDATE facts SET updated_at=?, change_seq=?, version=version+1 "
                         "WHERE user_id=? AND group_id=? AND fact=?",
-                        (now, *scope, new),
+                        (now, seq, *scope, new),
                     )
                     changed += 1
         for raw in add:
             fact = sanitize_one_line(raw, 60)
             if fact:
+                seq += 1
                 changed += conn.execute(
-                    "INSERT OR IGNORE INTO facts(user_id, group_id, fact, created_at, updated_at) "
-                    "VALUES(?,?,?,?,?)",
-                    (*scope, fact, now, now),
+                    "INSERT OR IGNORE INTO facts"
+                    "(user_id, group_id, fact, created_at, updated_at, change_seq) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (*scope, fact, now, now, seq),
                 ).rowcount
         conn.execute(
             "DELETE FROM facts WHERE user_id=? AND group_id=? AND id NOT IN "
             "(SELECT id FROM facts WHERE user_id=? AND group_id=? "
-            "ORDER BY updated_at DESC, id DESC LIMIT ?)",
+            "ORDER BY change_seq DESC, updated_at DESC, id DESC LIMIT ?)",
             (*scope, *scope, max(0, max_facts)),
         )
     return changed
@@ -298,7 +310,7 @@ def get_profile(
         facts = [
             r[0] for r in _db().execute(
                 "SELECT fact FROM facts WHERE user_id=? AND group_id=? "
-                "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                "ORDER BY change_seq DESC, updated_at DESC, id DESC LIMIT ?",
                 (user_id, _PRIVATE_SCOPE if group_id is None else group_id, limit),
             )
         ]

@@ -17,8 +17,6 @@ import json
 import logging
 import random
 import re
-import shutil
-import subprocess
 import time as time_mod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +24,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 
 import httpx
-from nonebot import on_message
+from nonebot import get_driver, on_message
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent, MessageSegment
 from nonebot.exception import FinishedException
 
@@ -47,10 +45,22 @@ from src.shared.utils import (
     domain_matches,
     extract_first_url,
     group_allowed,
+    has_command_prefix,
     sanitize_one_line,
     send_notice,
     send_reply,
+    spawn,
 )
+from src.shared.video import (
+    cached_video,
+    cleanup_unconfirmed,
+    cleanup_video_cache,
+    run_media_process,
+    send_video_file,
+)
+from src.shared.video import download_limiter as _dl_limiter
+from src.shared.video import download_lock as _dl_lock
+from src.shared.video import ffmpeg_executable as _ffmpeg
 
 logger = logging.getLogger("media_parser")
 
@@ -68,8 +78,6 @@ VIDEO_DIR = Path("data/videos")
 _DY_PLAY_API = "https://www.iesdouyin.com/aweme/v1/play/"
 
 _limiter = RateLimiter(plugin_config.parser_rate_per_min, 60)
-_dl_limiter = RateLimiter(plugin_config.bili_dl_per_min, 60)
-_dl_lock = asyncio.Lock()
 
 
 def _clean_cookie(raw: str) -> str:
@@ -94,7 +102,7 @@ _note_cache: "TTLCache" = TTLCache(maxsize=256, ttl=1800)
 
 
 async def _has_media_url(event: MessageEvent) -> bool:
-    if not group_allowed(event):
+    if not group_allowed(event) or has_command_prefix(event.get_plaintext()):
         return False
     if isinstance(event, GroupMessageEvent) and not group_plugin_enabled(event, "media_parser"):
         return False
@@ -103,7 +111,7 @@ async def _has_media_url(event: MessageEvent) -> bool:
 
 
 # priority 9：抢在 link_parser(10) 之前；video_parser(4) 对抖音链接已让位
-media_matcher = on_message(rule=_has_media_url, priority=9, block=False)
+media_matcher = on_message(rule=_has_media_url, priority=8, block=True)
 
 
 async def _grab(url: str, headers: dict, timeout: float = 20.0) -> str:
@@ -121,7 +129,7 @@ async def _send_images(images: list[str]) -> None:
             if image:
                 await media_matcher.send(MessageSegment.image(image[0]))
         except Exception:
-            logger.warning("配图发送失败：%s", u)
+            logger.warning("配图发送失败")
             return
 
 
@@ -250,38 +258,20 @@ def _parse_douyin(page: str) -> tuple[str, str, list[str], str | None] | None:
 
 # ── 视频下载发送 ──────────────────────────────────────────────────────
 
-def _ffmpeg() -> str | None:
-    if plugin_config.ffmpeg_path:
-        return plugin_config.ffmpeg_path
-    return shutil.which("ffmpeg")
-
-
-def _mix_av(video: Path, audio: Path, dest: Path) -> bool:
-    """ffmpeg 合成音视频轨（小红书分离流用），失败返回 False。"""
+async def _mix_av(video: Path, audio: Path, dest: Path) -> None:
     ffmpeg = _ffmpeg()
     if not ffmpeg:
-        return False
-    try:
-        subprocess.run(
-            [ffmpeg, "-y", "-loglevel", "error",
-             "-protocol_whitelist", "file", "-f", "mov", "-i", str(video),
-             "-protocol_whitelist", "file", "-f", "mov", "-i", str(audio),
-             "-c", "copy", str(dest)],
-            timeout=plugin_config.bili_video_timeout,
-            check=True,
-        )
-        return dest.exists()
-    except Exception as e:
-        logger.warning("ffmpeg 合成失败：%s", e)
-        return False
+        raise FileNotFoundError("ffmpeg")
+    await run_media_process(
+        ffmpeg, "-y", "-loglevel", "error",
+        "-protocol_whitelist", "file", "-f", "mov", "-i", str(video),
+        "-protocol_whitelist", "file", "-f", "mov", "-i", str(audio),
+        "-c", "copy", str(dest),
+    )
 
 
-async def _send_video_file(event: MessageEvent, path: Path) -> None:
-    try:
-        await media_matcher.send(MessageSegment.video(path.resolve().as_uri()))
-    except Exception:
-        logger.exception("视频消息发送失败")
-        await send_reply(media_matcher, event, "❌ 视频下载好了但发送失败（可能超过群文件限制）", 500)
+async def _send_video_file(event: MessageEvent, path: Path) -> bool:
+    return await send_video_file(media_matcher, path, get_driver().config.api_timeout)
 
 
 async def _deliver_video(
@@ -300,8 +290,8 @@ async def _deliver_video(
     VIDEO_DIR.mkdir(parents=True, exist_ok=True)
     cached = VIDEO_DIR / f"{tag}_{key}.mp4"
     limit = plugin_config.bili_video_max_mb * 1024 * 1024
-    if cached.is_file() and 0 < cached.stat().st_size <= limit:
-        await _send_video_file(event, cached)
+    if hit := cached_video(cached):
+        await _send_video_file(event, hit)
         return
     if _dl_lock.locked():
         await send_reply(media_matcher, event, "已经有视频在下载了，稍等它发完再试", 500)
@@ -311,46 +301,54 @@ async def _deliver_video(
         timeout = plugin_config.bili_video_timeout
 
         async def download(source: str, target: Path) -> None:
-            # 平台 Cookie 只用于官方页面/播放端点，CDN 轨道不带登录态。
             source_headers = (
                 headers if tag == "douyin" and source.startswith(_DY_PLAY_API + "?") else UA_HEADERS
             )
-            await asyncio.wait_for(
-                download_public_file(source, target, headers=source_headers,
-                                     timeout=timeout, max_bytes=limit),
-                timeout=timeout,
+            await download_public_file(
+                source, target, headers=source_headers, timeout=timeout, max_bytes=limit,
             )
 
+        async def prepare(work: Path) -> Path:
+            output = work / "video.mp4"
+            if mix:
+                video, audio = work / "video-track.mp4", work / "audio-track.m4a"
+                await download(mix[0], video)
+                await download(mix[1], audio)
+                await _mix_av(video, audio, output)
+            else:
+                await download(url, output)
+            size = output.stat().st_size
+            if not size:
+                raise ValueError("视频文件为空")
+            if size > limit:
+                raise PayloadTooLarge
+            return output.replace(cached) if plugin_config.bili_video_keep else output
+
+        workdir = TemporaryDirectory(dir=VIDEO_DIR, ignore_cleanup_errors=True)
         try:
-            with TemporaryDirectory(dir=VIDEO_DIR) as workdir:
-                work = Path(workdir)
-                output = work / "video.mp4"
-                if mix:
-                    video, audio = work / "video-track.mp4", work / "audio-track.m4a"
-                    await download(mix[0], video)
-                    await download(mix[1], audio)
-                    if not await asyncio.to_thread(_mix_av, video, audio, output):
-                        await send_reply(media_matcher, event, "❌ 音视频合成失败，放弃发送", 500)
-                        return
-                else:
-                    await download(url, output)
-                size = output.stat().st_size
-                if not size:
-                    raise ValueError("视频文件为空")
-                if size > limit:
-                    raise PayloadTooLarge
-                output.replace(cached)
-        except (asyncio.TimeoutError, httpx.TimeoutException):
-            await send_reply(media_matcher, event, "❌ 视频下载超时了", 500)
-            return
-        except PayloadTooLarge:
-            await send_reply(media_matcher, event, f"❌ 视频超过 {plugin_config.bili_video_max_mb}MB 上限", 500)
-            return
-        except Exception as e:
-            logger.warning("视频下载失败 %s: %s", url, e)
-            await send_reply(media_matcher, event, f"❌ 视频下载失败（{type(e).__name__}）", 500)
-            return
-    await _send_video_file(event, cached)
+            try:
+                path = await asyncio.wait_for(prepare(Path(workdir.name)), timeout)
+            except (asyncio.TimeoutError, httpx.TimeoutException):
+                await send_reply(media_matcher, event, "❌ 视频下载或合成超时了", 500)
+                return
+            except PayloadTooLarge:
+                await send_reply(
+                    media_matcher, event, f"❌ 视频超过 {plugin_config.bili_video_max_mb}MB 上限", 500,
+                )
+                return
+            except Exception as exc:
+                logger.warning("视频下载失败：%s", type(exc).__name__)
+                await send_reply(media_matcher, event, "❌ 视频下载或合成失败", 500)
+                return
+            confirmed = await _send_video_file(event, path)
+            if confirmed and path == cached:
+                spawn(asyncio.to_thread(cleanup_video_cache, VIDEO_DIR))
+            elif not confirmed and path != cached:
+                spawn(cleanup_unconfirmed(workdir))
+                workdir = None
+        finally:
+            if workdir is not None:
+                workdir.cleanup()
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────
@@ -376,7 +374,7 @@ async def handle_media(event: MessageEvent):
     if not _limiter.check(
         event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
     ):
-        logger.info("media_parser 触发限流，跳过 %s", url)
+        logger.info("media_parser 触发限流")
         await media_matcher.finish()
 
     host = web_host(url)
@@ -391,7 +389,7 @@ async def handle_media(event: MessageEvent):
         # matcher.finish() 的正常退出方式，别当错误吃掉
         raise
     except Exception as e:
-        logger.exception("media 解析失败 %s", url)
+        logger.warning("媒体解析失败 %s: %s", host, type(e).__name__)
         await send_reply(media_matcher, event, f"❌ 解析失败了（{type(e).__name__}）", 500)
         await media_matcher.finish()
 
@@ -641,7 +639,7 @@ async def _handle_heybox(event: MessageEvent, url: str):
             resp = await client.get(f"https://api.xiaoheihe.cn{api_path}", params=params)
         body = resp.json()
     except Exception as e:
-        logger.warning("小黑盒接口失败 %s: %s", url, e)
+        logger.warning("小黑盒接口失败：%s", type(e).__name__)
         await send_reply(media_matcher, event, f"❌ 小黑盒接口请求失败（{type(e).__name__}）", 500)
         await media_matcher.finish()
     if str(body.get("status")) == "show_captcha":
@@ -650,7 +648,7 @@ async def _handle_heybox(event: MessageEvent, url: str):
         await send_reply(media_matcher, event, "❌ 小黑盒风控了，过几分钟再试这条", 500)
         await media_matcher.finish()
     if str(body.get("status")) != "ok":
-        logger.warning("小黑盒接口返回异常：%s", str(body.get("msg"))[:100])
+        logger.warning("小黑盒接口返回异常")
         await send_reply(media_matcher, event, "❌ 小黑盒接口拒绝了请求（可能签名机制变了）", 500)
         await media_matcher.finish()
     link = (body.get("result") or {}).get("link") or {}

@@ -37,8 +37,9 @@ USAGE = "用法：/image 描述（/生图 同义），如 /image 一只戴墨镜
 
 _limiter = RateLimiter(plugin_config.image_gen_rate_per_min, 60)
 _gen_lock = asyncio.Lock()
+_admitted = 0
 
-# 优先级 4：抢在 chat(5) 之前，避免 "/image" 被当成聊天内容
+# 优先级 4：抢在 chat(12) 之前，避免 "/image" 被当成聊天内容
 draw_cmd = on_command(
     "image", aliases={"生图"}, rule=group_plugin_allowed("image_gen"), priority=4, block=True
 )
@@ -80,9 +81,9 @@ def _nl_draw_ready(event: MessageEvent) -> bool:
     return image_gen.image_gen_ready() and parse_nl_prompt(event.get_plaintext()) is not None
 
 
-# 同为优先级 4：命令 matcher 先注册，"/生图 ..." 会被命令先吃掉不会重复触发
+# 在显式命令和搜索之后处理自然语言请求。
 nl_draw = on_message(
-    rule=Rule(group_plugin_allowed("image_gen"), _nl_draw_ready), priority=4, block=True
+    rule=Rule(group_plugin_allowed("image_gen"), _nl_draw_ready), priority=5, block=True
 )
 
 
@@ -96,32 +97,40 @@ async def handle_nl_draw(event: MessageEvent):
 
 async def _do_draw(matcher, event: MessageEvent, prompt: str) -> None:
     """生成并发图：命令与自然语言触发共用（限流/进度提示/错误文案一致）。"""
+    global _admitted
+    if _admitted >= 1 + plugin_config.image_gen_queue_size:
+        await matcher.finish("生图队列已满，请稍后再试")
     if not _limiter.check(
         event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
     ):
         await matcher.finish("生图太频繁啦，一分钟后再试")
 
-    queued = "（前面还有一张在生成，会自动排队）" if _gen_lock.locked() else ""
-    await send_notice(matcher, event, f"🎨 正在生图，稍等一会儿…{queued}")
-    start = time.monotonic()
+    queued = f"（前面有 {_admitted} 个请求）" if _admitted else ""
+    _admitted += 1
     try:
-        async with _gen_lock:
-            start = time.monotonic()  # 重置为纯生成起点，排队等待不计入超时
-            data = await image_gen.generate(prompt)
-    # asyncio.TimeoutError 在 3.10 上与内置 TimeoutError 不是同一个类，都要列出
-    except (asyncio.TimeoutError, TimeoutError):
-        elapsed = time.monotonic() - start
-        logger.warning(
-            "图像生成超时（%.0f 秒），提示词：%s（服务慢就把 image_gen_timeout 调大）",
-            elapsed, prompt[:80],
-        )
-        await matcher.finish(
-            f"生图超时了（超过 {int(elapsed)} 秒），服务可能比较慢，稍后再试一次"
-        )
-    except Exception:
-        logger.exception("图像生成失败，提示词：%s", prompt[:80])
-        await matcher.finish("生图出错了，稍后再试试换个描述")
-
+        await send_notice(matcher, event, f"🎨 正在生图，稍等一会儿…{queued}")
+        try:
+            await asyncio.wait_for(_gen_lock.acquire(), timeout=plugin_config.image_gen_queue_timeout)
+        except asyncio.TimeoutError:
+            await matcher.finish("排队超时，已取消本次生图，请稍后再试")
+        try:
+            if not await group_plugin_allowed("image_gen")(event):
+                await matcher.finish()
+            start = time.monotonic()
+            try:
+                data = await image_gen.generate(prompt)
+            except (asyncio.TimeoutError, TimeoutError):
+                logger.warning("图像生成超时（%.0f 秒）", time.monotonic() - start)
+                await matcher.finish("生图超时了，稍后再试一次")
+            except Exception as exc:
+                logger.warning("图像生成失败：%s", type(exc).__name__)
+                await matcher.finish("生图出错了，稍后再试试换个描述")
+        finally:
+            _gen_lock.release()
+    finally:
+        _admitted -= 1
+    if not await group_plugin_allowed("image_gen")(event):
+        await matcher.finish()
     await matcher.send(MessageSegment.reply(event.message_id) + MessageSegment.image(data))
     await matcher.finish()
 

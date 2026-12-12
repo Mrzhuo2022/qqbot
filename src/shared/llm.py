@@ -20,7 +20,8 @@ from weakref import WeakValueDictionary
 from openai import APIConnectionError, AsyncOpenAI, RateLimitError
 
 from src.shared import chat_store
-from src.shared.config import plugin_config
+from src.shared.config import fallback_ready as _fallback_ready
+from src.shared.config import plugin_config, vision_key
 from src.shared.utils import sanitize_bot_output, spawn, wrap_untrusted
 
 logger = logging.getLogger("llm")
@@ -41,6 +42,25 @@ class _Session:
 _sessions: WeakValueDictionary[str, _Session] = WeakValueDictionary()
 _compaction_slots = asyncio.Semaphore(2)
 
+
+@dataclass(frozen=True)
+class SessionTicket:
+    key: str
+    session: _Session
+    revision: int
+
+    def current(self) -> bool:
+        return self.session.revision == self.revision
+
+
+def begin_session(key: str) -> SessionTicket:
+    session = _sessions.setdefault(key, _Session())
+    return SessionTicket(key, session, session.revision)
+
+
+class SessionCleared(Exception):
+    """等待会话锁期间已被清空，不应再调用模型。"""
+
 # ── 主/备通道健康状态（进程内，重启归零）────────────────
 _main_failures = 0  # 主通道最近一次连续失败的请求数
 _request_seq = 0  # 请求计数，故障期间每 _PROBE_EVERY 次探活主通道一次
@@ -55,17 +75,8 @@ def _main_ready() -> bool:
     return bool(plugin_config.llm_api_key)
 
 
-def _fallback_ready() -> bool:
-    return bool(
-        plugin_config.llm_fallback_api_key and plugin_config.llm_fallback_model
-    )
-
-
 def vision_ready() -> bool:
-    return bool(
-        plugin_config.llm_vision_model
-        and (plugin_config.llm_vision_api_key or plugin_config.llm_api_key)
-    )
+    return bool(plugin_config.llm_vision_model and vision_key())
 
 
 def main_healthy() -> bool:
@@ -85,9 +96,11 @@ def _get_client(vision: bool = False) -> AsyncOpenAI:
     global _client, _vision_client
     if vision:
         # vision 模型可能部署在不同厂商（DeepSeek 不支持图片），endpoint 单独可配
+        if not vision_ready():
+            raise RuntimeError("视觉通道配置不完整")
         if _vision_client is None:
             _vision_client = AsyncOpenAI(
-                api_key=plugin_config.llm_vision_api_key or plugin_config.llm_api_key,
+                api_key=vision_key(),
                 base_url=plugin_config.llm_vision_base_url or plugin_config.llm_base_url or None,
                 max_retries=0,
             )
@@ -103,6 +116,8 @@ def _get_client(vision: bool = False) -> AsyncOpenAI:
 
 def _get_fallback_client() -> AsyncOpenAI:
     global _fallback_client
+    if not _fallback_ready():
+        raise RuntimeError("备用通道配置不完整")
     if _fallback_client is None:
         _fallback_client = AsyncOpenAI(
             api_key=plugin_config.llm_fallback_api_key,
@@ -142,6 +157,7 @@ async def llm_chat(
     prompt: str,
     key: str | None = None,
     image_data_url: str | None = None,
+    *, ticket: SessionTicket | None = None,
 ) -> str:
     """发起一次 LLM 对话；key 不为 None 时自动带上下文并落盘历史。
 
@@ -156,10 +172,15 @@ async def llm_chat(
 
     if key is None:
         return await _chat_with_history(system, prompt, None, image_data_url)
-    session = _sessions.setdefault(key, _Session())
-    revision = session.revision
-    async with session.lock:
-        return await _chat_with_history(system, prompt, key, image_data_url, session, revision)
+    ticket = ticket or begin_session(key)
+    if ticket.key != key:
+        raise ValueError("会话不匹配")
+    async with ticket.session.lock:
+        if not ticket.current():
+            raise SessionCleared
+        return await _chat_with_history(
+            system, prompt, key, image_data_url, ticket.session, ticket.revision,
+        )
 
 
 async def _chat_with_history(
@@ -206,6 +227,8 @@ async def _chat_with_history(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.1, plugin_config.llm_timeout)
     for index, channel in enumerate(order):
+        if session is not None and session.revision != revision:
+            raise SessionCleared
         try:
             client, model = _channel(channel, is_vision)
             remaining_channels = len(order) - index
@@ -221,7 +244,7 @@ async def _chat_with_history(
             if channel == "main" and not is_vision:
                 _main_failures += 1
                 logger.warning(
-                    "主通道调用失败（%.120s），%s", e,
+                    "主通道调用失败（%s），%s", type(e).__name__,
                     "备用通道接管" if "fallback" in order else "未配置备用通道",
                 )
     if answer is None:
@@ -274,7 +297,7 @@ async def _call_channel(client: AsyncOpenAI, model: str, messages: list[dict]) -
         except (APIConnectionError, RateLimitError, asyncio.TimeoutError, TimeoutError) as e:
             if attempt == 1:
                 raise
-            logger.warning("LLM 调用瞬时失败（%.120s），2 秒后重试", e)
+            logger.warning("LLM 调用瞬时失败（%s），2 秒后重试", type(e).__name__)
             await asyncio.sleep(2)
     assert resp is not None
     raw = resp.choices[0].message.content or ""
