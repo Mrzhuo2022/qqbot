@@ -7,7 +7,7 @@ def test_help_lists_user_commands():
     text = build_help(is_admin=False)
     for token in (
         "/help", "/reset", "/profile", "/forget",
-        "/jev", "/news", "/quote", "/digest", "/remind", "/rank",
+        "/jev", "/news", "/quote", "/digest", "/catchup", "/回顾", "/remind", "/rank",
         "/weather", "/translate",
     ):
         assert token in text, f"帮助里漏了 {token}"

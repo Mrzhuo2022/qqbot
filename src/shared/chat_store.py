@@ -212,7 +212,7 @@ def _read_group_lines(group_id: int, now: datetime) -> list[GroupLine]:
 
 def load_group_lines(
     group_id: int, *, since_ts: int | None = None, until_ts: int | None = None,
-    exclude_message_id: int | None = None,
+    exclude_message_id: int | None = None, members_only: bool = False,
 ) -> list[str]:
     with _lock:
         lines = _read_group_lines(group_id, datetime.now())
@@ -222,6 +222,7 @@ def load_group_lines(
             if (since_ts is None or line["timestamp"] >= since_ts)
             and (until_ts is None or line["timestamp"] < until_ts)
             and (exclude_message_id is None or line.get("message_id") != exclude_message_id)
+            and (not members_only or line.get("user_id") is not None)
         ]
 
 

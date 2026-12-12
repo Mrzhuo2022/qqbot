@@ -23,6 +23,7 @@ HELP_TEXT = (
     "/hndaily /hn日报 —— HN 每日科技精选（读本机 hn-daily）\n"
     "/search [源] 关键词 —— 联网搜索（可点名 tavily/博查 等；@我 或唤醒词带「搜一下」也触发）\n"
     "/quote /一言 —— 随机一句话\n"
+    "/catchup /回顾 [今天|昨天|2h|100] —— 回顾本群话题、结论与待办，长文合并转发\n"
     "/digest /晚报 —— 预览今晚的群聊晚报\n"
     "/remind 30min 事 —— 定时提醒（list 查看 / cancel 编号 取消）\n"
     "/rank /排行 —— 今日水群排行（week 看近 7 天）\n"
@@ -34,6 +35,7 @@ HELP_TEXT = (
 ADMIN_TEXT = (
     "\n\n🛠 管理员专属：\n"
     "/bot status —— 运行状态（含本群各功能开关）\n"
+    "/bot 订阅 回顾 · /bot 退订 回顾 —— 管理本群每日推送\n"
     "/bot clear [all] —— 清会话记忆\n"
     "/bot off|on <功能> —— 群级开关（如 /bot off 聊天）\n"
     "/bot memory [QQ] [群号] —— 私聊查看档案；/bot forget [QQ] —— 删除档案\n"

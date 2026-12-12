@@ -14,13 +14,15 @@ from src.shared import group_context, llm, memory, tts
 from src.shared.config import fallback_ready, plugin_config
 from src.shared.storage import (
     PLUGINS,
+    digest_targets,
     get_setting,
     group_plugin_enabled,
     group_plugin_override_id,
     session_key_str,
+    set_digest_subscription,
     set_group_plugin_id,
 )
-from src.shared.utils import is_superuser, send_reply
+from src.shared.utils import is_superuser, parse_hhmm, send_reply
 
 _STARTED = time.time()
 
@@ -54,7 +56,7 @@ PLUGIN_ALIASES.update({
     "主动": "proactive", "主动发言": "proactive", "分析": "chat_analyze",
     "jev": "chat_analyze", "一言bot": "quote",
     "热点": "ainews", "ai新闻": "ainews", "日报": "ainews", "tts": "voice",
-    "联网": "search",
+    "联网": "search", "回顾": "group_digest", "群聊回顾": "group_digest", "catchup": "group_digest",
 })
 
 
@@ -70,6 +72,16 @@ async def _admin_only(event: MessageEvent) -> bool:
 
 
 bot_cmd = on_command("bot", rule=_admin_only, priority=3, block=True)
+
+
+def _review_status(event: GroupMessageEvent) -> str:
+    if event.group_id not in digest_targets():
+        return "本群未订阅每日回顾，可用 /bot 订阅 回顾"
+    if not group_plugin_enabled(event, "group_digest"):
+        return "本群已订阅每日回顾，功能已暂停，可用 /bot on 回顾"
+    if not parse_hhmm(plugin_config.digest_time):
+        return "本群已订阅每日回顾，定时任务未启用，请检查 digest_time"
+    return f"本群已订阅每日回顾，每天 {plugin_config.digest_time} 汇总，素材不足时跳过"
 
 
 @bot_cmd.handle()
@@ -112,7 +124,16 @@ async def handle_bot(event: MessageEvent):
             schedules.append(f"待发提醒 {pending} 条")
         if schedules:
             lines.append("定时任务：" + " · ".join(schedules))
+        retries = [
+            name for key, name in (
+                ("daily_news", "新闻"), ("ainews", "AI 日报"),
+                ("hndaily", "HN 日报"), ("group_digest", "群聊回顾"),
+            ) if get_setting(f"retry:{key}_retry")
+        ]
+        if retries:
+            lines.append("执行中或待补发：" + "、".join(retries))
         if isinstance(event, GroupMessageEvent):
+            lines.append(_review_status(event))
             states = []
             for p in PLUGINS:
                 state = "开" if group_plugin_enabled(event, p) else "关"
@@ -122,6 +143,14 @@ async def handle_bot(event: MessageEvent):
             lines.append("本群插件：" + "  ".join(states) + "（★=手动设置）")
         await send_reply(bot_cmd, event, "\n".join(lines), plugin_config.reply_chunk_chars, quote=False)
         await bot_cmd.finish()
+
+    if action in ("订阅", "退订") and _resolve_plugin(arg) == "group_digest":
+        if not isinstance(event, GroupMessageEvent):
+            await bot_cmd.finish("请在要管理的群里使用该命令")
+        set_digest_subscription(event.group_id, action == "订阅")
+        if action == "退订":
+            await bot_cmd.finish("本群已退订每日回顾，仍可手动使用 /回顾")
+        await bot_cmd.finish(_review_status(event))
 
     if action == "clear":
         if isinstance(event, GroupMessageEvent) and arg == "all":
@@ -191,6 +220,7 @@ async def handle_bot(event: MessageEvent):
 
     await bot_cmd.finish(
         "用法：/bot status\n"
+        "/bot 订阅 回顾 或 /bot 退订 回顾  管理本群每日推送\n"
         "/bot clear [all]  清会话记忆\n"
         "/bot off|on <功能>  群级开关，如 /bot off 聊天、/bot on 生图、/bot off 语音\n"
         "/bot memory [QQ] [群号]  私聊查看长期记忆\n"

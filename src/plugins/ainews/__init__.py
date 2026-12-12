@@ -259,7 +259,10 @@ async def _auto_push(retries: int = 0, report_day: str | None = None) -> None:
 
 
 def _register_job() -> None:
-    register_daily(scheduler, plugin_config.ainews_time, "ainews_daily", _auto_push)
+    register_daily(
+        scheduler, plugin_config.ainews_time, "ainews_daily", _auto_push,
+        retry_id="ainews_retry", today=_today_cn,
+    )
 
 
 _register_job()

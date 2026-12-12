@@ -92,6 +92,11 @@ def set_setting(key: str, value) -> None:
     _settings_store.set(key, value)
 
 
+def remove_setting(key: str) -> None:
+    if key in _settings_store.data:
+        _settings_store.remove(key)
+
+
 # ── 群级功能开关（.env 默认 + /bot off|on 运行时覆盖）────
 
 # 所有支持群级开关的插件名（group_plugin_off 的合法值也来自这里）
@@ -136,3 +141,31 @@ def set_group_plugin_id(group_id: int, plugin: str, enabled: bool) -> None:
     data = dict(data) if isinstance(data, dict) else {}
     data[plugin] = enabled
     _settings_store.set(key, data)
+
+
+def _digest_subscriptions() -> dict[str, bool]:
+    saved = get_setting("digest:subscriptions", {})
+    if not isinstance(saved, dict) or any(
+        not key.isascii() or not key.isdecimal() or len(key) > 18 or not isinstance(value, bool)
+        for key, value in saved.items()
+    ):
+        raise ValueError("群回顾订阅记录损坏，请检查 settings.json")
+    return saved
+
+
+def digest_targets() -> list[int]:
+    """订阅仅覆盖接收意愿，群白名单及功能开关仍然有效。"""
+    defaults = plugin_config.digest_groups or plugin_config.group_whitelist
+    targets = dict.fromkeys(defaults)
+    for key, subscribed in _digest_subscriptions().items():
+        if subscribed:
+            targets[int(key)] = None
+        else:
+            targets.pop(int(key), None)
+    return [gid for gid in targets if group_allowed_id(gid)]
+
+
+def set_digest_subscription(group_id: int, subscribed: bool) -> None:
+    if not group_allowed_id(group_id):
+        raise ValueError("目标群不在白名单")
+    set_setting("digest:subscriptions", {**_digest_subscriptions(), str(group_id): subscribed})

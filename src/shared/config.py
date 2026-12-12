@@ -184,11 +184,13 @@ class Config(BaseModel):
 
     # ── 群聊晚报（每晚定时总结当天群聊推送）──
     # 生成时间 HH:MM，留空关闭定时（/digest 命令仍可用）
-    digest_time: str = "22:30"
+    digest_time: str = "23:00"
     # 推送目标群号，留空则跟随 group_whitelist
     digest_groups: list[int] = []
-    # 最多取多少条当天消息做素材
-    digest_max_messages: int = Field(100, gt=0)
+    # 每次回顾最多分析的有效群消息数，支持按时间或最近条数查看
+    digest_max_messages: int = Field(300, gt=0, le=1000)
+    # 超过此长度的回顾优先使用合并转发
+    digest_forward_chars: int = Field(600, gt=0)
     # 当天消息低于该条数不出晚报（安静群不打扰）
     digest_min_messages: int = Field(10, ge=0)
     # 每群每分钟最多几次手动生成（/digest 预览）

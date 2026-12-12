@@ -87,13 +87,14 @@ async def flush() -> None:
 
 def recent(
     group_id: int, n: int, *, since_ts: int | None = None, until_ts: int | None = None,
-    exclude_message_id: int | None = None,
+    exclude_message_id: int | None = None, members_only: bool = False,
 ) -> list[str]:
-    """最近 n 条记录，旧→新。"""
+    """最近 n 条记录，旧→新。members_only 排除没有群成员 ID 的机器人回复。"""
     if n <= 0 or not plugin_config.group_context_enabled:
         return []
     return chat_store.load_group_lines(
         group_id, since_ts=since_ts, until_ts=until_ts, exclude_message_id=exclude_message_id,
+        members_only=members_only,
     )[-min(n, MAXLEN):]
 
 

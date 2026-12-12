@@ -23,6 +23,7 @@ from src.plugins import (
     admin,
     chat,
     forward_parser,
+    group_digest,
     help_cmd,
     link_parser,
     search,
@@ -108,6 +109,7 @@ def bot(tmp_path, monkeypatch):
     for plugin in (chat, search, video_parser, link_parser, forward_parser):
         monkeypatch.setattr(plugin, "_limiter", RateLimiter(12, 60))
     monkeypatch.setattr(chat, "_user_limiter", RateLimiter(4, 60))
+    monkeypatch.setattr(group_digest, "_limiter", RateLimiter(4, 60))
     chat_store.init(tmp_path / "chat.db")
     memory.init(tmp_path / "memory.db")
     yield OfflineBot()
@@ -253,3 +255,86 @@ def test_chat_quoted_message_is_answered_once(bot):
     llm._call_channel.assert_awaited_once()
     assert "引用中的文字" in llm._call_channel.await_args.args[2][-1]["content"]
     assert len(bot.sent) == 1
+
+
+@pytest.mark.parametrize("command", ["/catchup 2h", "/回顾 100", "/群聊回顾 今天", "/晚报", "/digest"])
+def test_review_command_forwards_once_without_chat(bot, monkeypatch, command):
+    import time
+
+    original = bot.call_api
+    calls = []
+    forwards = []
+    rows = [
+        {"group_id": 42, "message_id": i, "sender": {"user_id": 22, "nickname": "小李"},
+         "message": "讨论周末的活动", "time": int(time.time())}
+        for i in range(12)
+    ]
+
+    async def api(action, **params):
+        calls.append(action)
+        if action == "get_group_msg_history":
+            assert params["group_id"] == 42
+            return {"messages": rows}
+        if action == "send_group_forward_msg":
+            assert params["group_id"] == 42
+            forwards.append(params["messages"])
+            return {"message_id": 501}
+        return await original(action, **params)
+
+    monkeypatch.setattr(bot, "call_api", api)
+    monkeypatch.setattr(cfg, "digest_forward_chars", 70)
+    answer = "已确认周六集合，具体地点待定。" * 90 + "最后一条"
+    llm._call_channel.return_value = answer
+    asyncio.run(handle_event(bot, event(command, mention=True)))
+    llm._call_channel.assert_awaited_once()
+    assert calls == ["send_msg", "get_group_msg_history", "send_group_forward_msg"]
+    assert len(forwards) == 1 and len(forwards[0]) > 1
+    body = "".join(node["data"]["content"][0]["data"]["text"] for node in forwards[0])
+    assert answer in body
+    assert chat_store.session_count() == 0
+    assert storage.get_setting("digest:delivery") is None
+
+
+def test_catchup_private_disabled_and_invalid_requests_never_read_history(bot):
+    async def run():
+        await handle_event(bot, event("/回顾 今天", group=None))
+        assert "私聊" in bot.sent[-1]
+        await handle_event(bot, event("/回顾 0h"))
+        assert "用法" in bot.sent[-1]
+        await handle_event(bot, event("/bot off 回顾"))
+        assert not storage.group_plugin_enabled_id(42, "group_digest")
+        count = len(bot.sent)
+        await handle_event(bot, event("/catchup", mention=True))
+        await handle_event(bot, event("/晚报", mention=True))
+        await handle_event(bot, event("/回顾 2h", group=55))
+        assert len(bot.sent) == count
+        llm._call_channel.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_digest_subscription_admin_scope_persistence_and_status(bot, monkeypatch):
+    monkeypatch.setattr(cfg, "group_whitelist", [])
+    monkeypatch.setattr(cfg, "digest_groups", [])
+    monkeypatch.setattr(cfg, "digest_time", "23:00")
+
+    async def run():
+        assert not storage.digest_targets()
+        await handle_event(bot, event("/bot 订阅 回顾", user=8))
+        await handle_event(bot, event("/bot 订阅 回顾", group=None))
+        assert not storage.digest_targets()
+        await handle_event(bot, event("/bot 订阅 回顾"))
+        assert "23:00" in bot.sent[-1]
+        path = storage._settings_store.path
+        monkeypatch.setattr(storage, "_settings_store", storage.JsonStore(path))
+        assert storage.digest_targets() == [42]
+        await handle_event(bot, event("/bot status"))
+        assert "本群已订阅每日回顾" in bot.sent[-1]
+        monkeypatch.setattr(cfg, "group_whitelist", [77])
+        assert 42 not in storage.digest_targets()
+        monkeypatch.setattr(cfg, "group_whitelist", [42])
+        await handle_event(bot, event("/bot 退订 回顾"))
+        assert not storage.digest_targets()
+        assert storage.group_plugin_enabled_id(42, "group_digest")
+
+    asyncio.run(run())

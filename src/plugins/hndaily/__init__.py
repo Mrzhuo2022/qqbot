@@ -29,14 +29,13 @@ from nonebot_plugin_apscheduler import scheduler
 
 from src.shared.config import plugin_config
 from src.shared.daily_delivery import DailyDelivery, push_targets, register_daily, run_scheduled
+from src.shared.reports import forward_nodes, send_report
 from src.shared.storage import group_plugin_enabled_id
 from src.shared.utils import (
     group_plugin_allowed,
     is_superuser,
     sanitize_bot_output,
     send_notice,
-    send_reply,
-    split_message,
 )
 
 logger = logging.getLogger("hndaily")
@@ -116,35 +115,20 @@ def build_latest() -> tuple[str, list[str]] | None:
 
 
 def _forward_nodes(self_id: str, texts: list[str]) -> list[dict]:
-    """文本列表 → OneBot v11 自定义转发节点（发送侧标准格式）。"""
-    return [
-        {
-            "type": "node",
-            "data": {
-                "user_id": str(self_id),
-                "nickname": "HN 日报",
-                "content": [{"type": "text", "data": {"text": t}}],
-            },
-        }
-        for t in texts
-    ]
+    return forward_nodes(self_id, "HN 日报", texts)
 
 
 async def _send_report(bot, event: MessageEvent, texts: list[str]) -> None:
-    """命令场景发合并转发；协议端不支持时回落纯文本分段，别烂尾。"""
-    is_group = isinstance(event, GroupMessageEvent)
+    group = event.group_id if isinstance(event, GroupMessageEvent) else None
+    target = ("group_id", group) if group is not None else ("user_id", event.user_id)
     try:
-        await bot.call_api(
-            "send_group_forward_msg" if is_group else "send_private_forward_msg",
-            **({"group_id": event.group_id} if is_group else {"user_id": event.user_id}),
-            messages=_forward_nodes(bot.self_id, texts),
+        await send_report(
+            bot, target, "\n\n".join(texts), nodes=_forward_nodes(bot.self_id, texts),
+            allowed=lambda: group is None or group_plugin_enabled_id(group, "hndaily"),
         )
-    except Exception:
-        logger.exception("合并转发发送失败，回落纯文本")
-        await send_reply(
-            hndaily_cmd, event, "\n\n".join(texts), plugin_config.reply_chunk_chars,
-            quote=False, force_text=True,
-        )
+    except Exception as exc:
+        logger.warning("HN 日报发送失败：%s", type(exc).__name__)
+        await hndaily_cmd.finish("日报未能完整发送，请稍后再试")
 
 
 async def _push_daily(force: bool = False, *, expected_day: str | None = None) -> tuple[int, int, str]:
@@ -183,27 +167,17 @@ async def _push_daily(force: bool = False, *, expected_day: str | None = None) -
             field, identifier = target
             if field == "group_id" and not group_plugin_enabled_id(identifier, "hndaily"):
                 continue
-            channel = "group" if field == "group_id" else "private"
-            delivered = False
             try:
-                await bot.call_api(f"send_{channel}_forward_msg", messages=nodes, **{field: identifier})
-                delivered = True
-            except Exception:
-                logger.exception("HN 日报转发推送失败，回落纯文本：%s=%s", field, identifier)
-                try:
-                    for part in split_message("\n\n".join(texts), plugin_config.reply_chunk_chars):
-                        if day != _today_cn() or (
-                            field == "group_id" and not group_plugin_enabled_id(identifier, "hndaily")
-                        ):
-                            break
-                        if part.strip():
-                            await bot.call_api(
-                                f"send_{channel}_msg", message=part, **{field: identifier},
-                            )
-                    else:
-                        delivered = True
-                except Exception:
-                    logger.exception("HN 日报推送失败：%s=%s", field, identifier)
+                delivered = await send_report(
+                    bot, target, "\n\n".join(texts), nodes=nodes, delivery=_delivery,
+                    date=date, force=force,
+                    allowed=lambda f=field, i=identifier: day == _today_cn() and (
+                        f != "group_id" or group_plugin_enabled_id(i, "hndaily")
+                    ),
+                )
+            except Exception as exc:
+                logger.warning("HN 日报推送失败：%s=%s (%s)", field, identifier, type(exc).__name__)
+                delivered = False
             if delivered:
                 _delivery.complete(date, target)
                 ok += 1
@@ -225,7 +199,10 @@ async def _auto_push(retries: int = 0, report_day: str | None = None) -> None:
 
 
 def _register_job() -> None:
-    register_daily(scheduler, plugin_config.hndaily_time, "hndaily_daily", _auto_push)
+    register_daily(
+        scheduler, plugin_config.hndaily_time, "hndaily_daily", _auto_push,
+        retry_id="hndaily_retry", today=_today_cn,
+    )
 
 
 _register_job()

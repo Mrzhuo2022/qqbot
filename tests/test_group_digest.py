@@ -102,10 +102,12 @@ def test_collect_today_falls_back_to_only_dated_current_messages(tmp_path):
             raise RuntimeError("no history api")
 
     gd.group_context.init(tmp_path / "chat.db")
-    gd.group_context.append(10000, "一", "昨天", timestamp=TS_YESTERDAY)
-    gd.group_context.append(10000, "二", "今天", timestamp=TS_TODAY)
-    gd.group_context.append(10000, "三", "明天", timestamp=TS_END)
-    assert asyncio.run(gd._collect_today(DeadApiBot(), 10000, gd._today())) == ["二：今天"]
+    gd.group_context.append(10000, "一", "昨天", user_id=1, timestamp=TS_YESTERDAY)
+    gd.group_context.append(10000, "二", "今天", user_id=2, timestamp=TS_TODAY)
+    gd.group_context.append(10000, "三", "明天", user_id=3, timestamp=TS_END)
+    gd.group_context.append(10000, "我", "机器人回复", timestamp=TS_TODAY)
+    window = gd._day_window(gd._today())
+    assert asyncio.run(gd._collect_history(DeadApiBot(), 10000, window)) == (["二：今天"], "本地缓存")
 
 
 def test_report_uses_scheduler_day_and_excludes_next_midnight(monkeypatch):

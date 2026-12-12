@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from src.plugins import ainews, daily_news, group_digest, hndaily
-from src.shared import storage
+from src.shared import daily_delivery, storage
 from src.shared.config import plugin_config
 
 REPORT_DAY = "2026-11-11"
@@ -88,13 +88,18 @@ def test_auto_push_retries_only_pending_targets(
         field, identifier = failing
         assert f"{field}:{identifier}" not in ledger.get(f"{name}:delivery")[REPORT_DAY]
 
-        # 模拟重启后的账本读取，再执行补发任务。
+        # 丢弃内存中的 job，仅读取磁盘记录恢复任务。
+        scheduled.clear()
+        retry_id = plugin.__name__.split(".")[-1] + "_retry"
+        assert ledger.get("retry:" + retry_id)["attempt"] == 1
         monkeypatch.setattr(storage, "_settings_store", ledger)
+        daily_delivery.restore_retry(plugin.scheduler, retry_id, auto_push, REPORT_DAY, enabled=True)
         first_pass = False
         called.clear()
         builds.clear()
         fn, args = scheduled.pop()
         await fn(*args)
+        assert ledger.get("retry:" + retry_id) is None
         assert called == [failing]
         if name == "digest":
             assert builds == [222]
@@ -256,7 +261,8 @@ def test_hn_fallback_full_text_and_delivery_mark(monkeypatch, tmp_path, failure)
     monkeypatch.setattr(hndaily, "get_bot", Bot)
     result = asyncio.run(hndaily._push_daily())
     if failure:
-        assert result[:2] == (0, 1) and not store.data
+        assert result[:2] == (0, 1) and not store.get("hndaily:delivery")
+        assert store.get("hndaily:parts")["offsets"]["group_id:12"]["offset"] > 0
     else:
         assert result[:2] == (1, 0)
         assert "".join(parts) == "\n\n".join(nodes)
@@ -285,7 +291,8 @@ def test_hn_does_not_continue_fallback_after_midnight(monkeypatch, tmp_path):
 
     monkeypatch.setattr(hndaily, "get_bot", Bot)
     assert asyncio.run(hndaily._push_daily())[:2] == (0, 1)
-    assert len(parts) == 1 and not store.data
+    assert len(parts) == 1 and not store.get("hndaily:delivery")
+    assert store.get("hndaily:parts")["day"] == REPORT_DAY
 
 
 def test_explicit_push_groups_are_subject_to_whitelist_and_runtime_switch(tmp_path, monkeypatch):
@@ -304,3 +311,86 @@ def test_explicit_push_groups_are_subject_to_whitelist_and_runtime_switch(tmp_pa
     monkeypatch.setattr(daily_news, "build_digest", build)
     asyncio.run(daily_news._push_news(force=True))
     bot.call_api.assert_awaited_once_with("send_group_msg", group_id=11, message="新闻内容")
+
+
+@pytest.mark.parametrize("expired, enabled", [(True, True), (False, False), (False, True)])
+def test_restore_retry_validates_schedule_and_deadline(tmp_path, monkeypatch, expired, enabled):
+    import datetime as dt
+    from unittest.mock import Mock
+
+    store = storage.JsonStore(tmp_path / "settings.json")
+    monkeypatch.setattr(storage, "_settings_store", store)
+    now = dt.datetime(2026, 11, 11, 10, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(daily_delivery, "_utc_now", lambda: now)
+    scheduler = Mock()
+    daily_delivery._save_attempt("job", REPORT_DAY, 2, now - dt.timedelta(hours=1))
+    day = "2026-11-12" if expired else REPORT_DAY
+    daily_delivery.restore_retry(scheduler, "job", AsyncMock(), day, enabled=enabled)
+    if expired or not enabled:
+        scheduler.add_job.assert_not_called()
+        assert not store.data
+    else:
+        options = scheduler.add_job.call_args.kwargs
+        assert options["args"] == [2, day] and options["replace_existing"]
+        assert options["run_date"] == now + dt.timedelta(seconds=15)
+
+
+def test_cancelled_push_is_resumable(tmp_path, monkeypatch):
+    store = storage.JsonStore(tmp_path / "settings.json")
+    monkeypatch.setattr(storage, "_settings_store", store)
+    monkeypatch.setattr(daily_news, "_today", lambda: REPORT_DAY)
+    monkeypatch.setattr(daily_news, "_push_news", AsyncMock(side_effect=asyncio.CancelledError))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(daily_news._auto_push())
+    assert store.get("retry:daily_news_retry")["attempt"] == 0
+
+
+def test_hn_resume_after_restart_skips_forward_and_confirmed_parts(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr(storage, "_settings_store", storage.JsonStore(path))
+    monkeypatch.setattr(plugin_config, "hndaily_groups", [12])
+    monkeypatch.setattr(plugin_config, "hndaily_users", [])
+    monkeypatch.setattr(plugin_config, "reply_chunk_chars", 4)
+    monkeypatch.setattr(hndaily, "_today_cn", lambda: REPORT_DAY)
+    monkeypatch.setattr(hndaily, "build_latest", lambda: (REPORT_DAY, ["AAAABBBBCCCC"]))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    parts = []
+    forward_attempts = []
+
+    class Bot:
+        self_id = "999"
+
+        async def call_api(self, api, **data):
+            if "forward" in api:
+                forward_attempts.append(api)
+                raise RuntimeError("转发不支持")
+            if parts == ["AAAA"] and data["message"] == "BBBB":
+                parts.append("中断")
+                raise RuntimeError("断开连接")
+            parts.append(data["message"])
+
+    monkeypatch.setattr(hndaily, "get_bot", Bot)
+    assert asyncio.run(hndaily._push_daily())[:2] == (0, 1)
+    assert "AAAA" not in path.read_text(encoding="utf-8")
+    monkeypatch.setattr(storage, "_settings_store", storage.JsonStore(path))
+    assert asyncio.run(hndaily._push_daily())[:2] == (1, 0)
+    assert parts == ["AAAA", "中断", "BBBB", "CCCC"]
+    assert forward_attempts == ["send_group_forward_msg"]
+    assert storage.get_setting("hndaily:parts") is None
+    assert storage.get_setting("hndaily:delivery") == {REPORT_DAY: ["group_id:12"]}
+
+
+def test_offline_history_does_not_consume_digest_delivery(tmp_path, monkeypatch):
+    store = storage.JsonStore(tmp_path / "settings.json")
+    monkeypatch.setattr(storage, "_settings_store", store)
+    monkeypatch.setattr(plugin_config, "digest_groups", [42])
+    monkeypatch.setattr(plugin_config, "group_context_enabled", False)
+    bot = AsyncMock()
+    bot.self_id = "777"
+    bot.call_api.side_effect = [TimeoutError(), {"messages": []}]
+    monkeypatch.setattr(group_digest, "get_bot", lambda: bot)
+    assert asyncio.run(group_digest._push_digest())[:2] == (0, 1)
+    assert not store.data
+    assert asyncio.run(group_digest._push_digest())[:2] == (0, 0)
+    assert bot.call_api.await_count == 2
+    assert store.get("digest:delivery") == {group_digest._today(): ["group_id:42"]}
