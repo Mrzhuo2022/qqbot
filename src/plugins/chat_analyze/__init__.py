@@ -156,6 +156,7 @@ async def handle_analyze(event: GroupMessageEvent, bot: Bot, args: Message = Com
     if not _limiter.check(event.group_id):
         await analyze_cmd.finish("分析太频繁啦，一分钟后再试")
     if not jev.jev_ready():
+        # 群里只提示功能不可用，维护者可从日志和 README 查看配置方法。
         logger.warning("/jev 被触发但未配置（jev_local_url / jev_api_key 均为空）")
         await analyze_cmd.finish("分析功能还没配置好，暂时用不了")
     await send_notice(analyze_cmd, event, "⏳ 正在分析群聊，稍等一会儿…")

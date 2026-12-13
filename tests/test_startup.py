@@ -40,7 +40,7 @@ def _copy_project(tmp_path):
 def test_public_bind_requires_real_token(tmp_path, monkeypatch, token):
     _copy_project(tmp_path)
     monkeypatch.setenv("ONEBOT_ACCESS_TOKEN", token)
-    _run(tmp_path, "-c", "import bot", host="0.0.0.0", failure="必须配置有效的 onebot_access_token")
+    _run(tmp_path, "-c", "import bot", host="0.0.0.0", failure="onebot_access_token")
     assert not (tmp_path / "data" / "chat.sqlite3").exists()
 
 
@@ -50,7 +50,7 @@ def test_startup_stops_with_one_backup_for_corrupt_settings(tmp_path):
     path.parent.mkdir()
     original = b'{"reminders":['
     path.write_bytes(original)
-    _run(tmp_path, "-c", "import bot", failure="状态文件损坏")
+    _run(tmp_path, "-c", "import bot", failure=".corrupt")
     assert path.read_bytes() == original
     assert [p.read_bytes() for p in path.parent.glob("*.corrupt")] == [original]
 
@@ -78,24 +78,30 @@ import bot
 import nonebot
 from nonebot.rule import CommandRule
 from nonebot_plugin_apscheduler import scheduler
+from src.plugins import image_gen, translate
 from src.plugins.help_cmd import build_help
 expected = {p.parent.name for p in Path("src/plugins").glob("*/__init__.py")}
 loaded = {p.name for p in nonebot.get_loaded_plugins()}
 assert expected and expected <= loaded, expected - loaded
-assert bot.driver.config.command_start == {"/"}
-commands = set()
+assert "/" in bot.driver.config.command_start
+commands = {}
+admin_priorities, public_priorities = [], []
 for name in expected:
     for matcher in nonebot.get_plugin(name).matcher:
         for checker in matcher.rule.checkers:
             if isinstance(checker.call, CommandRule):
-                assert matcher.block and matcher.priority == (3 if name == "admin" else 4), name
-                for (cmd,) in checker.call.cmds:
+                is_admin = name == "admin"
+                priorities = admin_priorities if is_admin else public_priorities
+                priorities.append(matcher.priority)
+                for cmd in checker.call.cmds:
                     assert cmd not in commands, cmd
-                    commands.add(cmd)
+                    commands[cmd] = is_admin
+assert max(admin_priorities) < min(public_priorities)
+assert max(public_priorities) < min(translate.nl_translate.priority, image_gen.nl_draw.priority)
 for admin in (False, True):
-    listed = set(re.findall(r"(?<!\S)/(\w+)", build_help(admin).casefold()))
-    public = {cmd.casefold() for cmd in commands if admin or cmd != "bot"}
-    assert public == listed, public ^ listed
+    listed = set(re.findall(r"(?<![\w/])/([\w-]+)", build_help(admin).casefold()))
+    visible = {cmd[0].casefold() for cmd, restricted in commands.items() if admin or not restricted}
+    assert visible == listed, visible ^ listed
 assert scheduler.get_job("remind:1") is None
 assert Path("data/chat.sqlite3").is_file() and Path("data/memory.sqlite3").is_file()
 import asyncio

@@ -1,6 +1,7 @@
 # NapCat（QQ 协议端）Docker 部署方式
 # 启动：docker compose up -d
 # 登录/配置：浏览器打开 http://127.0.0.1:6099 （WebUI）
+# Windows 也可以直接安装 NapCat，见项目根目录 README.md 的「快速开始」。
 
 services:
   napcat:

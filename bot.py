@@ -52,7 +52,8 @@ if nonebot.get_plugin("chat") is None:
 
 if any(Path("data", name).is_file() for name in ("chat.db", "memory.db")):
     logging.warning(
-        "检测到旧 .db 文件。如需导入，请先停机备份，运行 python -m src.migrate_legacy --help。"
+        "检测到旧 .db 文件，启动时不会自动导入。如需迁移，请先停机备份，"
+        "按 docs/data-maintenance.md 操作。查看参数请运行 uv run --locked python -m src.migrate_legacy --help"
     )
 
 # 初始化本地存储，清理过期会话

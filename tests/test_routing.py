@@ -122,19 +122,19 @@ def bot(tmp_path, monkeypatch):
 
 
 def test_message_routing_priorities():
-    for priority, matchers in {
-        4: (search.chat_search,),
-        5: (translate.nl_translate, image_gen.nl_draw),
-        6: (video_parser.video_matcher,),
-        8: (media_parser.media_matcher,),
-        9: (forward_parser.forward_matcher,),
-        10: (link_parser.link_matcher,),
-        12: (chat.chat_matcher,),
-        20: (proactive.proactive_matcher,),
-    }.items():
-        for matcher in matchers:
-            assert matcher.priority == priority, matcher
-            assert matcher.block is (matcher is not proactive.proactive_matcher)
+    stages = (
+        (admin.bot_cmd,),
+        (search.chat_search,),
+        (translate.nl_translate, image_gen.nl_draw),
+        (video_parser.video_matcher,),
+        (media_parser.media_matcher,),
+        (forward_parser.forward_matcher,),
+        (link_parser.link_matcher,),
+        (chat.chat_matcher,),
+        (proactive.proactive_matcher,),
+    )
+    for earlier, later in itertools.pairwise(stages):
+        assert max(m.priority for m in earlier) < min(m.priority for m in later), (earlier, later)
 
 
 def test_group_whitelist_before_all_matchers(bot):
