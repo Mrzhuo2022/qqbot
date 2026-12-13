@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from src.plugins.admin import PLUGIN_NAMES, _resolve_plugin
+from src.plugins.admin import PLUGIN_ALIASES, PLUGIN_NAMES, _resolve_plugin
 from src.shared import storage
 from src.shared.config import plugin_config
 
@@ -53,5 +53,6 @@ def test_resolve_plugin_aliases():
     assert _resolve_plugin("chat") == "chat"  # 英文键直通
     assert _resolve_plugin("不存在的") is None
     assert _resolve_plugin("123") is None
-    # 中文名表覆盖全部插件（/bot status 展示与 off|on 参数共用一张表）
-    assert set(PLUGIN_NAMES) == set(storage.PLUGINS)
+    for key, label in PLUGIN_NAMES.items():
+        assert _resolve_plugin(key) == _resolve_plugin(label) == key
+    assert set(PLUGIN_ALIASES.values()) <= set(storage.PLUGINS)

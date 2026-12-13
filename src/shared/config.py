@@ -4,6 +4,28 @@ import httpx
 from nonebot import get_plugin_config
 from pydantic import BaseModel, Field, field_validator
 
+PLUGIN_NAMES = {
+    "chat": "聊天",
+    "link_parser": "链接",
+    "video_parser": "视频",
+    "media_parser": "媒体解析",
+    "forward_parser": "转发解析",
+    "chat_analyze": "群聊分析",
+    "quote": "一言",
+    "news": "新闻",
+    "ainews": "AI热点",
+    "hndaily": "HN日报",
+    "search": "搜索",
+    "group_digest": "晚报",
+    "remind": "提醒",
+    "rank": "排行",
+    "weather": "天气",
+    "translate": "翻译",
+    "image_gen": "生图",
+    "proactive": "主动回复",
+    "voice": "语音",
+}
+
 
 class Config(BaseModel):
     # OneBot 反向 WS 鉴权令牌，需与 NapCat 网络配置一致
@@ -43,7 +65,6 @@ class Config(BaseModel):
     group_whitelist: list[int] = []
 
     # 各群单独关闭的功能：{"群号": ["插件名", ...]}，如 {"123456": ["proactive", "news"]}
-    # 可选插件名见 src/shared/storage.py 的 PLUGINS（README 有中文对照表）；重启生效
     group_plugin_off: dict[int, list[str]] = {}
 
     # 疑似注入话术检测（加强防护 + 回复标注），关闭可减少误报
@@ -304,6 +325,9 @@ def log_config_warnings() -> None:
     import logging
 
     log = logging.getLogger("config")
+    disabled = {name for names in plugin_config.group_plugin_off.values() for name in names}
+    if not disabled.issubset(PLUGIN_NAMES):
+        log.warning("group_plugin_off 中有未知插件，支持的名称为 %s", ", ".join(PLUGIN_NAMES))
     if not onebot_token_configured():
         log.warning(
             "onebot_access_token 为空或仍为示例值：请在 .env 配置随机令牌，"

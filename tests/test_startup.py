@@ -2,23 +2,31 @@
 
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _run(cwd: Path, *args: str):
+def _run(cwd: Path, *args: str, host="127.0.0.1", failure=None):
     proc = subprocess.run(
         [sys.executable, "-X", "utf8", *args],
         cwd=cwd,
-        env={**os.environ, "HOST": "127.0.0.1", "PYTHONPATH": "", "LOG_LEVEL": "INFO"},
+        env={**os.environ, "HOST": host, "PYTHONPATH": "", "LOG_LEVEL": "INFO"},
         capture_output=True,
         timeout=45,
     )
     assert b"private-input-sentinel" not in proc.stdout + proc.stderr
-    assert proc.returncode == 0, (proc.stdout + proc.stderr).decode("utf-8", "replace")[-3000:]
+    output = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+    if failure:
+        assert proc.returncode != 0 and failure in output, output[-3000:]
+    else:
+        assert proc.returncode == 0, output[-3000:]
 
 
 def _copy_project(tmp_path):
@@ -28,23 +36,66 @@ def _copy_project(tmp_path):
     shutil.copyfile(ROOT / ".env.example", tmp_path / ".env")
 
 
+@pytest.mark.parametrize("token", ["", "please-change-me"])
+def test_public_bind_requires_real_token(tmp_path, monkeypatch, token):
+    _copy_project(tmp_path)
+    monkeypatch.setenv("ONEBOT_ACCESS_TOKEN", token)
+    _run(tmp_path, "-c", "import bot", host="0.0.0.0", failure="必须配置有效的 onebot_access_token")
+    assert not (tmp_path / "data" / "chat.sqlite3").exists()
+
+
+def test_startup_stops_with_one_backup_for_corrupt_settings(tmp_path):
+    _copy_project(tmp_path)
+    path = tmp_path / "data" / "settings.json"
+    path.parent.mkdir()
+    original = b'{"reminders":['
+    path.write_bytes(original)
+    _run(tmp_path, "-c", "import bot", failure="状态文件损坏")
+    assert path.read_bytes() == original
+    assert [p.read_bytes() for p in path.parent.glob("*.corrupt")] == [original]
+
+
 def test_startup_and_collection_preserve_settings(tmp_path):
     _copy_project(tmp_path)
     settings = tmp_path / "data" / "settings.json"
     settings.parent.mkdir()
     original = b'{"reminders":[{"id":1,"uid":2,"due":"2020-01-01T00:00:00","text":"test"}]}'
     settings.write_bytes(original)
+    legacy = settings.parent / "chat.db"
+    with closing(sqlite3.connect(legacy)) as conn:
+        conn.executescript("""
+            CREATE TABLE sessions(key,updated_at,messages);
+            INSERT INTO sessions VALUES ('g:12:7','2099-01-01','[]');
+        """)
+    before = legacy.read_bytes()
     _run(
         tmp_path,
         "-c",
-        """
+        r"""
 from pathlib import Path
+import re
 import bot
 import nonebot
+from nonebot.rule import CommandRule
 from nonebot_plugin_apscheduler import scheduler
+from src.plugins.help_cmd import build_help
 expected = {p.parent.name for p in Path("src/plugins").glob("*/__init__.py")}
 loaded = {p.name for p in nonebot.get_loaded_plugins()}
 assert expected and expected <= loaded, expected - loaded
+assert bot.driver.config.command_start == {"/"}
+commands = set()
+for name in expected:
+    for matcher in nonebot.get_plugin(name).matcher:
+        for checker in matcher.rule.checkers:
+            if isinstance(checker.call, CommandRule):
+                assert matcher.block and matcher.priority == (3 if name == "admin" else 4), name
+                for (cmd,) in checker.call.cmds:
+                    assert cmd not in commands, cmd
+                    commands.add(cmd)
+for admin in (False, True):
+    listed = set(re.findall(r"(?<!\S)/(\w+)", build_help(admin).casefold()))
+    public = {cmd.casefold() for cmd in commands if admin or cmd != "bot"}
+    assert public == listed, public ^ listed
 assert scheduler.get_job("remind:1") is None
 assert Path("data/chat.sqlite3").is_file() and Path("data/memory.sqlite3").is_file()
 import asyncio
@@ -62,6 +113,9 @@ asyncio.run(handle_event(Bot(nonebot.get_adapter(bot.OneBotV11Adapter), "999"), 
 """,
     )
     assert settings.read_bytes() == original
+    assert legacy.read_bytes() == before
+    with closing(sqlite3.connect(settings.parent / "chat.sqlite3")) as conn:
+        assert not conn.execute("SELECT * FROM sessions").fetchall()
 
     tests = tmp_path / "tests"
     tests.mkdir()

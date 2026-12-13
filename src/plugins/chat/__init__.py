@@ -127,7 +127,6 @@ async def handle_chat(event: MessageEvent, state: T_State):
     if not text and not (image_seg and vision_on):
         await chat_matcher.finish(random.choice(_IDLE_REPLIES))
     if not llm.llm_ready() and not vision_on:
-        # 配置细节（变量名/填法）不进群聊，README 和启动日志里都有
         logger.warning("chat 被触发但 LLM 未配置（主/备通道的 api_key 均为空）")
         await chat_matcher.finish("我的 AI 还没配置好，暂时聊不了～")
     scope = event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"

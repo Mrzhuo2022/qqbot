@@ -1,8 +1,4 @@
-"""帮助命令：/help 列出所有可用命令（/帮助 同义）。
-
-命令越来越多，群友在群里就能查；管理员额外多一段管理命令。
-文案是手工维护的清单——加新命令时记得同步这里和 README。
-"""
+"""按权限展示群聊帮助。"""
 
 from nonebot import on_command
 from nonebot.adapters.onebot.v11 import MessageEvent
@@ -21,11 +17,11 @@ HELP_TEXT = (
     "/news —— 今日 60 秒新闻\n"
     "/ainews /AI热点 —— AI 热点 Top10（日报 看今日日报）\n"
     "/hndaily /hn日报 —— HN 每日科技精选（读本机 hn-daily）\n"
-    "/search [源] 关键词 —— 联网搜索（可点名 tavily/博查 等；@我 或唤醒词带「搜一下」也触发）\n"
+    "/search [源] 关键词 /搜索 —— 联网搜索（可点名 tavily/博查 等；@我 或唤醒词带「搜一下」也触发）\n"
     "/quote /一言 —— 随机一句话\n"
-    "/catchup /回顾 [今天|昨天|2h|100] —— 回顾本群话题、结论与待办，长文合并转发\n"
+    "/catchup /回顾 /群聊回顾 [今天|昨天|2h|100] —— 回顾本群话题、结论与待办，长文合并转发\n"
     "/digest /晚报 —— 预览今晚的群聊晚报\n"
-    "/remind 30min 事 —— 定时提醒（list 查看 / cancel 编号 取消）\n"
+    "/remind 30min 事 /提醒 —— 定时提醒（list 查看 / cancel 编号 取消）\n"
     "/rank /排行 —— 今日水群排行（week 看近 7 天）\n"
     "/weather 城市 /天气 —— 查天气（今明两天）\n"
     "/translate [语言] 文 /翻译 —— 翻译（不填语言=中英互译）\n"
@@ -47,10 +43,7 @@ def build_help(is_admin: bool) -> str:
     return HELP_TEXT + (ADMIN_TEXT if is_admin else "")
 
 
-# 优先级 4：抢在 chat(12) 之前，避免 "/help" 被当成聊天内容
-help_cmd = on_command(
-    "help", aliases={"帮助"}, priority=4, block=True
-)
+help_cmd = on_command("help", aliases={"帮助"}, priority=4, block=True)
 
 
 @help_cmd.handle()

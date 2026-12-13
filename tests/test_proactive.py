@@ -150,14 +150,6 @@ def test_proactive_speak_send_failure(monkeypatch):
     assert why == "send"
 
 
-def test_admin_plugin_names_cover_all():
-    from src.plugins.admin import PLUGIN_NAMES
-    from src.shared.storage import PLUGINS
-
-    # 中文名表必须覆盖全部插件，/bot status 才能全用中文展示
-    assert set(PLUGIN_NAMES) == set(PLUGINS)
-
-
 def test_quiet_period_begins_while_generating(monkeypatch):
     monkeypatch.setattr(pc, "_quiet_now", lambda: False)
 

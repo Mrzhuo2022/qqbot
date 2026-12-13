@@ -52,7 +52,7 @@ if nonebot.get_plugin("chat") is None:
 
 if any(Path("data", name).is_file() for name in ("chat.db", "memory.db")):
     logging.warning(
-        "检测到 .db 文件。机器人使用 .sqlite3 存储，如需导入请参阅 docs/data-maintenance.md。"
+        "检测到旧 .db 文件。如需导入，请先停机备份，运行 python -m src.migrate_legacy --help。"
     )
 
 # 初始化本地存储，清理过期会话

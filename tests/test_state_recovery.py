@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import ValidationError
 
-from src.migrate_legacy import migrate
 from src.plugins import remind
 from src.shared import chat_store, config, group_context, llm, memory, storage
 from src.shared.config import plugin_config
@@ -63,32 +62,6 @@ def test_reminder_rechecks_group_at_delivery(tmp_path, monkeypatch, off):
     asyncio.run(remind._fire(1))
     get_bot.assert_not_called()
     assert store.get("reminders") == []
-
-
-@pytest.mark.parametrize("include_facts", [False, True])
-def test_legacy_import_empty_only_and_scoped(tmp_path, include_facts):
-    with closing(sqlite3.connect(tmp_path / "chat.db")) as old:
-        old.executescript("""
-        CREATE TABLE sessions(key,updated_at,messages,summary);
-        INSERT INTO sessions VALUES ('g:42:7','2026-12-01','[]','一条摘要');
-        """)
-    with closing(sqlite3.connect(tmp_path / "memory.db")) as old:
-        old.executescript("""
-        CREATE TABLE members(user_id,nickname,first_seen,last_seen,chat_count);
-        CREATE TABLE facts(id,user_id,fact,created_at);
-        CREATE TABLE activity(group_id,user_id,day,msgs,nickname);
-        INSERT INTO members VALUES (7,'甲','','',1);
-        INSERT INTO facts VALUES (1,7,'旧事实','2025-01-01');
-        INSERT INTO activity VALUES (42,7,'2025-01-01',2,'甲');
-        """)
-    expected = {"会话": 1, "档案": 1, "活跃": 1}
-    if include_facts:
-        expected["私聊事实"] = 1
-    assert migrate(tmp_path, private_facts=include_facts) == expected
-    assert "会话" not in migrate(tmp_path, private_facts=True)
-    memory.init(tmp_path / "memory.sqlite3")
-    assert memory.get_profile(7)["facts"] == (["旧事实"] if include_facts else [])
-    assert not memory.get_facts(7, 42)
 
 
 def test_fact_order_and_eviction_on_frozen_clock(tmp_path, monkeypatch):

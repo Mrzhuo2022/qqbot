@@ -15,7 +15,7 @@ from typing import NoReturn
 
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 
-from src.shared.config import plugin_config
+from src.shared.config import PLUGIN_NAMES, plugin_config
 
 DATA_DIR = Path("data")
 
@@ -99,13 +99,7 @@ def remove_setting(key: str) -> None:
 
 # ── 群级功能开关（.env 默认 + /bot off|on 运行时覆盖）────
 
-# 所有支持群级开关的插件名（group_plugin_off 的合法值也来自这里）
-PLUGINS = (
-    "chat", "link_parser", "video_parser", "media_parser", "forward_parser",
-    "chat_analyze", "quote", "news", "ainews", "hndaily", "search",
-    "group_digest", "remind", "rank", "weather", "translate", "image_gen",
-    "proactive", "voice",
-)
+PLUGINS = tuple(PLUGIN_NAMES)
 
 
 def group_allowed_id(group_id: int) -> bool:

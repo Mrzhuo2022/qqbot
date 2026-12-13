@@ -11,7 +11,7 @@ from nonebot import on_command
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, MessageEvent
 
 from src.shared import group_context, llm, memory, tts
-from src.shared.config import fallback_ready, plugin_config
+from src.shared.config import PLUGIN_NAMES, fallback_ready, plugin_config
 from src.shared.storage import (
     PLUGINS,
     digest_targets,
@@ -25,29 +25,6 @@ from src.shared.storage import (
 from src.shared.utils import is_superuser, parse_hhmm, send_reply
 
 _STARTED = time.time()
-
-# 插件的中文名（/bot status 展示用）；英文名是 PLUGINS 里的键
-PLUGIN_NAMES = {
-    "chat": "聊天",
-    "link_parser": "链接",
-    "video_parser": "视频",
-    "media_parser": "媒体解析",
-    "forward_parser": "转发解析",
-    "chat_analyze": "群聊分析",
-    "quote": "一言",
-    "news": "新闻",
-    "ainews": "AI热点",
-    "hndaily": "HN日报",
-    "search": "搜索",
-    "group_digest": "晚报",
-    "remind": "提醒",
-    "rank": "排行",
-    "weather": "天气",
-    "translate": "翻译",
-    "image_gen": "生图",
-    "proactive": "主动回复",
-    "voice": "语音",
-}
 
 # /bot off|on 额外接受的叫法
 PLUGIN_ALIASES: dict[str, str] = {name: key for key, name in PLUGIN_NAMES.items()}

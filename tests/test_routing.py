@@ -2,6 +2,7 @@
 
 import asyncio
 import itertools
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from weakref import WeakValueDictionary
@@ -17,6 +18,7 @@ from nonebot.adapters.onebot.v11 import (
     PrivateMessageEvent,
 )
 from nonebot.adapters.onebot.v11.event import Reply, Sender
+from nonebot.matcher import Matcher
 from nonebot.message import handle_event
 
 from src.plugins import (
@@ -25,7 +27,10 @@ from src.plugins import (
     forward_parser,
     group_digest,
     help_cmd,
+    image_gen,
     link_parser,
+    media_parser,
+    proactive,
     search,
     translate,
     video_parser,
@@ -116,6 +121,22 @@ def bot(tmp_path, monkeypatch):
     httpx.AsyncClient.send.assert_not_awaited()
 
 
+def test_message_routing_priorities():
+    for priority, matchers in {
+        4: (search.chat_search,),
+        5: (translate.nl_translate, image_gen.nl_draw),
+        6: (video_parser.video_matcher,),
+        8: (media_parser.media_matcher,),
+        9: (forward_parser.forward_matcher,),
+        10: (link_parser.link_matcher,),
+        12: (chat.chat_matcher,),
+        20: (proactive.proactive_matcher,),
+    }.items():
+        for matcher in matchers:
+            assert matcher.priority == priority, matcher
+            assert matcher.block is (matcher is not proactive.proactive_matcher)
+
+
 def test_group_whitelist_before_all_matchers(bot):
     async def run():
         for cmd in ("/help", "/profile", "/forget", "/reset", "/bot status", "你好"):
@@ -137,6 +158,39 @@ def test_disabled_command_does_not_become_chat(bot):
     asyncio.run(handle_event(bot, event("/translate en 测试", mention=True)))
     llm._call_channel.assert_not_awaited()
     assert bot.sent == []
+
+
+@pytest.mark.parametrize(("feature", "command"), [
+    ("news", "news"),
+    ("ainews", "ainews"),
+    ("hndaily", "hndaily"),
+    ("group_digest", "digest"),
+    ("group_digest", "回顾"),
+    ("chat_analyze", "jev"),
+    ("image_gen", "image"),
+    ("rank", "rank"),
+    ("quote", "quote"),
+    ("remind", "remind"),
+    ("search", "search"),
+    ("translate", "translate"),
+    ("weather", "weather"),
+])
+def test_group_switch_controls_real_command_dispatch(bot, monkeypatch, feature, command):
+    module = "daily_news" if feature == "news" else feature
+    import_module(f"src.plugins.{module}")
+    assert feature in storage.PLUGINS
+    run = AsyncMock()
+    monkeypatch.setattr(Matcher, "run", run)
+
+    async def dispatch():
+        await handle_event(bot, event(f"/{command}"))
+        run.assert_awaited_once()
+        run.reset_mock()
+        storage.set_group_plugin_id(42, feature, False)
+        await handle_event(bot, event(f"/{command}", mention=True))
+        run.assert_not_awaited()
+
+    asyncio.run(dispatch())
 
 
 def test_search_before_video(bot, monkeypatch):
