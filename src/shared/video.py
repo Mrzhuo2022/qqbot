@@ -154,6 +154,10 @@ async def extract_video(url: str, options: dict, *, download: bool) -> dict:
     worker = Path(__file__).with_name("ytdlp_worker.py")
     raw = await run_media_process(sys.executable, "-I", str(worker), payload=payload)
     result = json.loads(raw)
+    events = result.pop("cdn_events", None)
+    if events:
+        bv = re.search(r"/(BV[a-zA-Z0-9]{10})", url)
+        logger.info("B站 CDN %s：%s", bv[1] if bv else "", " → ".join(events))
     if "error" in result:
         raise MediaProcessError(f"yt-dlp {result['error']}")
     return result
