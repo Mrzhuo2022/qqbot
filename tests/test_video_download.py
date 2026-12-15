@@ -1,6 +1,7 @@
-"""B站视频下载的文件解析测试（不联网，只测落盘文件判定逻辑）。"""
+"""视频下载、错误诊断、落盘与发送测试，不访问外部站点。"""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock
@@ -17,8 +18,10 @@ from src.plugins.video_parser import (
     bili_url_from_json_card,
     bili_url_from_text,
 )
+from src.shared import video as shared_video
 from src.shared.config import plugin_config
 from src.shared.fetch import PayloadTooLarge, UnsafeURL
+from src.shared.ytdlp_worker import _error_summary
 
 
 def test_video_rule_yields_to_matched_commands():
@@ -41,6 +44,61 @@ def test_resolve_rejects_missing_file():
         _resolve_video_file({"filepath": "Z:/no/such/file.mp4"}, max_mb=10)
     with pytest.raises(ValueError):
         _resolve_video_file({}, max_mb=10)
+
+
+def test_resolve_does_not_send_unmerged_track(tmp_path):
+    (tmp_path / "BV123.f30032.mp4").write_bytes(b"video only")
+    with pytest.raises(video_parser.VideoDownloadError, match="完整视频"):
+        _resolve_video_file({"id": "BV123"}, 10, tmp_path)
+
+
+@pytest.mark.parametrize(("info", "reason"), [
+    ({"duration": 901}, "15 分钟"),
+    ({"oversized": True}, "100MB"),
+])
+def test_bili_download_limits_and_retry_options(monkeypatch, tmp_path, info, reason):
+    extract = AsyncMock(return_value=info)
+    monkeypatch.setattr(video_parser, "extract_video", extract)
+    video = video_parser._BiliVideo("BV1nD1nzZErP", 2)
+    with pytest.raises(video_parser.VideoDownloadError, match=reason):
+        asyncio.run(video_parser._download_bili_video(video, tmp_path))
+    extract.assert_awaited_once()
+    url, options = extract.await_args.args
+    assert url.endswith("BV1nD1nzZErP?p=2")
+    assert options["retries"] == options["fragment_retries"] == 3
+    assert options["continuedl"] and not options["skip_unavailable_fragments"]
+
+
+@pytest.mark.parametrize(("message", "expected"), [
+    ("HTTP Error 403: Forbidden", "HTTP 403"),
+    ("ffmpeg is not installed", "未找到 FFmpeg"),
+    ("The read operation timed out", "网络超时"),
+    ("unknown exception", "未分类错误"),
+])
+def test_worker_diagnostics_never_echo_raw_text(message, expected):
+    detail = _error_summary(ValueError(f"{message}\nCookie: SESSDATA=hidden https://x/?sig=secret"))
+    assert detail == f"ValueError · {expected}"
+
+
+def test_bili_download_reports_short_read_only_in_log(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(video_parser, "VIDEO_DIR", tmp_path)
+    monkeypatch.setattr(video_parser, "_dl_limiter", SimpleNamespace(check=lambda _: True))
+    monkeypatch.setattr(plugin_config, "bili_video_silent", True)
+    send = AsyncMock()
+    monkeypatch.setattr(video_parser.video_matcher, "send", send)
+    detail = _error_summary(RuntimeError(
+        "Downloaded 524288 bytes, expected 3082894 bytes. Giving up after 3 retries\n"
+        "https://example.test/?token=secret"
+    ))
+    process = AsyncMock(return_value=json.dumps({"error": detail}).encode())
+    monkeypatch.setattr(shared_video, "run_media_process", process)
+    video = video_parser._BiliVideo("BV1nD1nzZErP")
+    asyncio.run(video_parser._send_video(SimpleNamespace(user_id=1), video))
+    process.assert_awaited_once()
+    send.assert_awaited_once_with("视频下载失败了，稍后再试试吧")
+    assert video.bvid in caplog.text and "524288" in caplog.text and "3082894" in caplog.text
+    assert "已重试 3 次" in caplog.text and "secret" not in caplog.text
+    assert not list(tmp_path.iterdir())
 
 
 def test_resolve_rejects_oversized_and_cleans(tmp_path):

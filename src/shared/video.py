@@ -121,6 +121,10 @@ async def _terminate(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
+class MediaProcessError(RuntimeError):
+    """只包含退出码或子进程返回的脱敏诊断，可写日志。"""
+
+
 async def run_media_process(*args: str, payload: bytes | None = None) -> bytes:
     """调用方用 wait_for 设置整个操作的期限。密钥只通过管道传递。"""
     flags = (
@@ -141,7 +145,7 @@ async def run_media_process(*args: str, payload: bytes | None = None) -> bytes:
         if proc.returncode is None:
             await _terminate(proc)
     if proc.returncode:
-        raise RuntimeError(f"媒体处理失败，退出码 {proc.returncode}")
+        raise MediaProcessError(f"媒体处理失败，退出码 {proc.returncode}")
     return stdout
 
 
@@ -149,7 +153,10 @@ async def extract_video(url: str, options: dict, *, download: bool) -> dict:
     payload = json.dumps({"url": url, "options": options, "download": download}).encode()
     worker = Path(__file__).with_name("ytdlp_worker.py")
     raw = await run_media_process(sys.executable, "-I", str(worker), payload=payload)
-    return json.loads(raw)
+    result = json.loads(raw)
+    if "error" in result:
+        raise MediaProcessError(f"yt-dlp {result['error']}")
+    return result
 
 
 def _video_delivery_uncertain(exc: Exception) -> bool:

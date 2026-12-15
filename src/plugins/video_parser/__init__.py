@@ -53,6 +53,7 @@ from src.shared.utils import (
     wrap_untrusted,
 )
 from src.shared.video import (
+    MediaProcessError,
     cached_video,
     cleanup_unconfirmed,
     cleanup_video_cache,
@@ -287,9 +288,10 @@ def _resolve_video_file(info: dict, max_mb: int, directory: Path | None = None) 
             candidates.append(str(info[key]))
     vid = str(info.get("id") or "")
     if re.fullmatch(r"[A-Za-z0-9_-]+", vid):
+        # 只接受最终成品，避免把合并前的 .f30032.mp4 单轨当成完整视频。
         candidates += [
-            str(p) for p in (directory or VIDEO_DIR).glob(f"{vid}*")
-            if p.suffix in (".mp4", ".mkv", ".webm", ".flv")
+            str((directory or VIDEO_DIR) / f"{vid}{suffix}")
+            for suffix in (".mp4", ".mkv", ".webm", ".flv")
         ]
 
     for raw in candidates:
@@ -304,10 +306,7 @@ def _resolve_video_file(info: dict, max_mb: int, directory: Path | None = None) 
                 path.unlink(missing_ok=True)
                 raise VideoDownloadError(f"视频实际大小超过 {max_mb}MB 上限")
             return path
-    logger.warning(
-        "B站视频不可下载：超过 %sMB/时长上限或需要登录，可配 bili_cookie 后重试", max_mb
-    )
-    raise VideoDownloadError(f"视频超过 {max_mb}MB/时长上限，或该视频需要登录才能下载")
+    raise VideoDownloadError("未找到完整视频文件，可能超过下载限制或需要登录")
 
 
 class VideoDownloadError(ValueError):
@@ -345,6 +344,11 @@ async def _download_bili_video(video: _BiliVideo, directory: Path) -> Path:
         "noplaylist": True,
         "allowed_extractors": ["bilibili"],
         "socket_timeout": min(30, plugin_config.bili_video_timeout),
+        # 仅重试下载请求，沿用同一临时目录和整次任务的超时。
+        "retries": 3,
+        "fragment_retries": 3,
+        "continuedl": True,
+        "skip_unavailable_fragments": False,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -357,10 +361,15 @@ async def _download_bili_video(video: _BiliVideo, directory: Path) -> Path:
     url = f"https://www.bilibili.com/video/{video.bvid}"
     if video.page is not None:
         url += f"?p={video.page}"
-    info = await extract_video(url, opts, download=True)
-    if info and "entries" in info:
+    info = await extract_video(url, opts, download=True) or {}
+    if "entries" in info:
         raise VideoDownloadError("不支持合集/多P，请发单个视频的链接")
-    return _resolve_video_file(info or {}, plugin_config.bili_video_max_mb, directory)
+    if info.get("oversized"):
+        raise VideoDownloadError(f"视频超过 {plugin_config.bili_video_max_mb}MB 上限")
+    duration = info.get("duration")
+    if isinstance(duration, (int, float)) and duration > plugin_config.bili_video_max_min * 60:
+        raise VideoDownloadError(f"视频时长超过 {plugin_config.bili_video_max_min} 分钟上限")
+    return _resolve_video_file(info, plugin_config.bili_video_max_mb, directory)
 
 
 def _compose_reply(title: str, info_text: str, summary: str, notice: str, has_llm: bool) -> str:
@@ -650,13 +659,16 @@ async def _send_video(event: MessageEvent, video: _BiliVideo) -> None:
                     timeout=plugin_config.bili_video_timeout,
                 )
             except (asyncio.TimeoutError, TimeoutError):
+                logger.warning("视频下载超时 %s（%s 秒）", video.bvid, plugin_config.bili_video_timeout)
                 await video_matcher.send("视频下载超时了，试试短一点的视频吧")
                 return
             except VideoDownloadError as e:
+                logger.warning("视频不可下载 %s: %s", video.bvid, e)
                 await video_matcher.send(str(e))
                 return
             except Exception as e:
-                logger.warning("视频下载失败 %s: %s", video.bvid, e)
+                detail = str(e) if isinstance(e, MediaProcessError) else type(e).__name__
+                logger.warning("视频下载失败 %s: %s", video.bvid, detail)
                 await video_matcher.send("视频下载失败了，稍后再试试吧")
                 return
             keep = plugin_config.bili_video_keep

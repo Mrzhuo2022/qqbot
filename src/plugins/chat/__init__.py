@@ -1,6 +1,6 @@
 """LLM 群聊插件。
 
-触发：@机器人、唤醒词（chat_wake_words），私聊任意消息。
+触发：@机器人、唤醒词（chat_wake_words），私聊忽略纯卡片通知。
 - 每人每群独立多轮记忆，落盘 data/chat.sqlite3（chat_store），重启不丢、按天过期
 - chat_group_context > 0 时，@机器人会带上最近群聊记录，bot"看得懂"群里在聊什么
 - llm_vision_model 配置后，@机器人发图片或引用带图消息可触发图片理解
@@ -59,17 +59,19 @@ _ERROR_REPLIES = (
 
 
 async def _triggered(event: MessageEvent) -> bool:
-    if not group_allowed(event) or has_command_prefix(event.get_plaintext()):
+    text = event.get_plaintext().strip()
+    if not group_allowed(event) or has_command_prefix(text):
         return False
     if not isinstance(event, GroupMessageEvent):
-        return True
+        # QQ 邮箱等通知以卡片私聊送达，适配器还可能附带空文本段。
+        kinds = {seg.type for seg in event.message if seg.type != "text"}
+        return bool(text) or not (kinds and kinds <= {"json", "xml", "card"})
     if not group_plugin_enabled(event, "chat"):
         return False
     # 注意：适配器在规则判断前会把 @自己 的消息段从 message 里删掉，
     # 只留 to_me=True 标志，所以这里不能用「扫描 at 段」的方式判断
     if event.to_me:
         return True
-    text = event.get_plaintext().strip()
     wake_words = [w for w in plugin_config.chat_wake_words if w]
     return bool(text) and any(text.startswith(w) for w in wake_words)
 

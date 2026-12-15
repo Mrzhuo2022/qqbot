@@ -211,6 +211,47 @@ def test_forward_standard_id_and_response(bot, group):
     llm._call_channel.assert_awaited_once()
 
 
+@pytest.mark.parametrize("card", [
+    MessageSegment.json('{"meta":{"title":"邮件通知"}}'),
+    MessageSegment.xml("<msg />"),
+    MessageSegment("card", {"title": "通知"}),
+])
+def test_private_notification_cards_are_silent(bot, card):
+    evt = event(card + MessageSegment.text("  "), group=None, mention=True)
+    evt.sub_type = "group"
+    asyncio.run(handle_event(bot, evt))
+    assert not bot.sent
+    llm._call_channel.assert_not_awaited()
+
+
+@pytest.mark.parametrize("content", [
+    MessageSegment.text("你好"),
+    MessageSegment.image("test"),
+    MessageSegment.json("{}") + MessageSegment.text("这是什么"),
+    MessageSegment.xml("<msg />") + MessageSegment.image("test"),
+])
+def test_private_chat_keeps_text_and_images(bot, monkeypatch, content):
+    monkeypatch.setattr(chat, "_download_image", AsyncMock(return_value="data:image/png;base64,AA"))
+    asyncio.run(handle_event(bot, event(content, group=None)))
+    llm._call_channel.assert_awaited_once()
+    assert bot.sent == ["模型回复"]
+
+
+def test_group_card_mention_still_triggers_chat(bot):
+    asyncio.run(handle_event(bot, event(MessageSegment.json("{}"), mention=True)))
+    assert len(bot.sent) == 1 and bot.sent[0] in chat._IDLE_REPLIES
+
+
+def test_private_video_share_card_still_reaches_parser(bot, monkeypatch):
+    monkeypatch.setattr(cfg, "bili_video_download", True)
+    monkeypatch.setattr(cfg, "bili_video_silent", True)
+    monkeypatch.setattr(video_parser, "_send_video", AsyncMock())
+    card = MessageSegment.json('{"url":"https://www.bilibili.com/video/BV1nD1nzZErP"}')
+    asyncio.run(handle_event(bot, event(card, group=None)))
+    video_parser._send_video.assert_awaited_once()
+    llm._call_channel.assert_not_awaited()
+
+
 def test_private_link_before_chat(bot, monkeypatch):
     url = "https://mp.weixin.qq.com/s/test"
     response = httpx.Response(200, text="page", request=httpx.Request("GET", url))
