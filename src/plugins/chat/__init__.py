@@ -42,6 +42,9 @@ logger = logging.getLogger("chat")
 _limiter = RateLimiter(plugin_config.chat_rate_per_min, 60)
 # 每用户限流：防一个人 @ 刷光整群的 LLM 额度
 _user_limiter = RateLimiter(plugin_config.chat_user_rate_per_min, 60)
+# 空内容搭话单独计数，不占正常聊天额度。私聊与各群分别限频。
+_idle_limiter = RateLimiter(min(3, plugin_config.chat_rate_per_min), 60)
+_idle_user_limiter = RateLimiter(min(1, plugin_config.chat_user_rate_per_min), 60)
 
 # 被 @/喊了但没说话（或只有图但 vision 没配）时的搭话，轮换着来不显机械
 _IDLE_REPLIES = (
@@ -117,7 +120,7 @@ chat_matcher = on_message(rule=_triggered, priority=12, block=True)
 
 @chat_matcher.handle()
 async def handle_chat(event: MessageEvent, state: T_State):
-    text = event.get_plaintext().strip()
+    text = _strip_wake_word(event.get_plaintext().strip())
     # 图片优先取直接发的；没有再看引用的消息里有没有图
     image_seg = next((s for s in event.message if s.type == "image"), None)
     image_from_quote = False
@@ -126,23 +129,19 @@ async def handle_chat(event: MessageEvent, state: T_State):
         image_from_quote = image_seg is not None
     vision_on = bool(image_seg and llm.vision_ready())
 
-    if not text and not (image_seg and vision_on):
+    scope = event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
+    if not text and not vision_on:
+        # 空 @、单独的唤醒词和无法识别的图片共用同一搭话额度。
+        if not check_all((_idle_limiter, scope), (_idle_user_limiter, session_key_str(event))):
+            return
         await chat_matcher.finish(random.choice(_IDLE_REPLIES))
     if not llm.llm_ready() and not vision_on:
         # 配置细节留给维护者查日志和 README，避免在群里暴露环境变量名。
         logger.warning("chat 被触发但 LLM 未配置（主/备通道的 api_key 均为空）")
         await chat_matcher.finish("我的 AI 还没配置好，暂时聊不了～")
-    scope = event.group_id if isinstance(event, GroupMessageEvent) else f"u:{event.user_id}"
     if not check_all((_limiter, scope), (_user_limiter, event.user_id)):
         logger.info("chat 触发限流，静默跳过")
         await chat_matcher.finish()
-
-    # 去掉命中的唤醒词前缀
-    text = _strip_wake_word(text)
-    if not text and not (image_seg and vision_on):
-        # 只喊了个唤醒词（比如单发一个"小"）：当打招呼处理，
-        # 别带着图片提示词去问 LLM
-        await chat_matcher.finish(random.choice(_IDLE_REPLIES))
 
     group_id = event.group_id if isinstance(event, GroupMessageEvent) else None
     prompt = text or "请看看这张图片，用中文简短描述并点评一下。"

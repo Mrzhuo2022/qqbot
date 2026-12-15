@@ -23,6 +23,7 @@ PLUGIN_NAMES = {
     "translate": "翻译",
     "image_gen": "生图",
     "proactive": "主动回复",
+    "repeater": "复读机",
     "voice": "语音",
 }
 

@@ -94,6 +94,10 @@ uv run --locked python bot.py
 
 私聊可直接发送文字或图片。聊天插件会忽略 QQ 邮箱提醒等纯卡片通知，能识别的 B 站分享卡片仍由视频插件处理。
 
+只 @机器人、只喊唤醒词或只发无法识别的表情、图片时，简短搭话单独限频。
+同群每人每分钟最多 1 次，全群最多 3 次，私聊每人每分钟最多 1 次。
+若聊天限额更低，则取较低值。超限后静默跳过，不占用正常文字和识图额度。
+
 | 触发方式 | 行为 |
 | --- | --- |
 | B 站视频或 b23.tv 链接 | 视频信息和摘要。默认下载符合限制的视频，确认发送后清理临时文件 |
@@ -150,7 +154,7 @@ uv run --locked python bot.py
 
 | 类别 | 群级开关名称 |
 | --- | --- |
-| 对话 | 聊天 `chat`、主动回复 `proactive`、语音 `voice` |
+| 对话 | 聊天 `chat`、主动回复 `proactive`、复读机 `repeater`、语音 `voice` |
 | 内容解析 | 链接 `link_parser`、视频 `video_parser`、媒体解析 `media_parser`、转发解析 `forward_parser` |
 | 日报与提醒 | 新闻 `news`、AI热点 `ainews`、HN日报 `hndaily`、晚报 `group_digest`、提醒 `remind` |
 | 群聊工具 | 群聊分析 `chat_analyze`、排行 `rank`、一言 `quote`、天气 `weather` |
@@ -174,8 +178,18 @@ uv run --locked python bot.py
 
 当历史超过 `llm_max_context_rounds`，且 `llm_history_compress=true`（默认）时，
 旧轮次在后台分批归入滚动摘要。成功后移除已压缩的原文，保留
-`llm_compress_keep_rounds` 轮原文和压缩期间的新消息。压缩失败时保留待压缩原文，
+`llm_compress_keep_rounds` 轮原文和压缩期间的新消息。整轮压缩（含分段请求和主备切换）
+共用 `llm_timeout` 秒。超时只记录警告，保留原有摘要和待压缩原文供后续重试。
 待压缩记录最多保留上下文轮数上限的四倍。会话和摘要在读取时都检查过期时间。
+
+## 群复读机
+
+同一群里，两位不同群友连续发送完全相同的纯文字，机器人就原样跟一句，不带引用。
+同一个人连发不会触发，后续多人接龙也只跟一次。换了内容就重新计数。
+图片、QQ 表情、@、引用和命令都会打断接龙。私聊不参与，机器人自己的消息不计数。
+
+复读机默认开启，不调用大模型。机器人管理员可在群里用 `/bot off 复读机` 关闭，
+用 `/bot on 复读机` 恢复。开关独立于主动回复。
 
 ## 主动回复
 
@@ -445,7 +459,8 @@ media_parser 处理小红书/抖音/小黑盒分享链接，**直接发内容本
   `proactive_cooldown` 冷却秒数，`proactive_quiet_start/end` 静音时段。
 - **长期记忆**：`memory_enabled` 控制自动记忆和本地活跃统计，`memory_max_facts`
   控制每人每个范围的事实条数，`memory_prompt_facts` 控制召回条数（默认 8），
-  `memory_extract_cooldown` 控制抽取的冷却秒数。
+  `memory_extract_cooldown` 控制抽取的冷却秒数。后台抽取共用 `llm_timeout` 的主备通道总时限，
+  超时后跳过本批并记录警告，后续消息正常处理。
 - **共享设施**：LLM 调用 `src/shared/llm.py`（会话隔离、输出净化）、
   会话存储 `chat_store.py`（多轮记忆 + 群上下文落盘）、
   群历史拉取 `history.py`、限流 `rate_limit.py`、缓存 `cache.py`、

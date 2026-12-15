@@ -17,7 +17,7 @@ import logging
 from dataclasses import dataclass, field
 from weakref import WeakValueDictionary
 
-from openai import APIConnectionError, AsyncOpenAI, RateLimitError
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from src.shared import chat_store
 from src.shared.config import fallback_ready as _fallback_ready
@@ -325,13 +325,16 @@ async def _shrink_history(history: list[dict], summary: str) -> str:
         return summary
     keep = min(max_len, max(2, plugin_config.llm_compress_keep_rounds * 2))
     try:
-        # 摘要在回复路径上，给 30 秒硬上限；LLM 慢/挂就退回截断，不卡回复
+        # 后台压缩可能分多次请求，整轮共用一个 llm_timeout，避免逐段累加等待。
         new_summary = await asyncio.wait_for(
             _summarize_history(summary, history[:-keep]),
-            timeout=_SUMMARIZE_TIMEOUT,
+            timeout=plugin_config.llm_timeout,
         )
         history[:] = history[-keep:]
         return new_summary
+    except (asyncio.TimeoutError, TimeoutError, APITimeoutError):
+        logger.warning("会话历史压缩超时（总时限 %s 秒），保留待压缩原文", plugin_config.llm_timeout)
+        return summary
     except Exception:
         logger.exception("会话历史压缩失败，保留待压缩原文")
         return summary
@@ -355,10 +358,6 @@ async def _compact_session(
         logger.exception("写回会话摘要失败")
     finally:
         session.compacting = False
-
-
-# 压缩摘要的单次硬上限（秒），独立于 llm_timeout（含重试可能更久）
-_SUMMARIZE_TIMEOUT = 30
 
 
 SUMMARIZE_SYSTEM = (

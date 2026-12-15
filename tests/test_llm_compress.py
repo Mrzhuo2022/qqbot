@@ -58,21 +58,55 @@ def test_shrink_keeps_pending_history_on_error(monkeypatch):
     assert history == _msgs(20)
 
 
-def test_shrink_keeps_pending_history_on_summary_timeout(monkeypatch):
+def test_shrink_keeps_pending_history_on_summary_timeout(monkeypatch, caplog):
     monkeypatch.setattr(plugin_config, "llm_max_context_rounds", 8)
     monkeypatch.setattr(plugin_config, "llm_history_compress", True)
     monkeypatch.setattr(plugin_config, "llm_compress_keep_rounds", 3)
-    monkeypatch.setattr(llm, "_SUMMARIZE_TIMEOUT", 0.01)
+    monkeypatch.setattr(plugin_config, "llm_timeout", 0.05)
+    calls = []
 
     async def slow(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return "未完成的部分摘要"
         await asyncio.sleep(0.5)
+        return "不应写入"
 
     monkeypatch.setattr(llm, "llm_chat", slow)
 
     history = _msgs(20)
-    summary = asyncio.run(llm._shrink_history(history, ""))
-    assert summary == ""
-    assert history == _msgs(20)
+    history[0]["content"] = "旧对话" * 1000
+    before = list(history)
+    summary = asyncio.run(llm._shrink_history(history, "原有摘要"))
+    assert len(calls) == 2
+    assert summary == "原有摘要" and history == before
+    assert len(caplog.records) == 1
+    record = caplog.records[0]
+    assert record.levelname == "WARNING" and record.exc_info is None
+    assert "压缩超时" in record.getMessage() and "旧对话" not in caplog.text
+
+
+def test_shrink_allows_fallback_after_primary_timeout(monkeypatch):
+    monkeypatch.setattr(plugin_config, "llm_timeout", 0.5)
+    monkeypatch.setattr(plugin_config, "llm_api_key", "test")
+    monkeypatch.setattr(plugin_config, "llm_max_context_rounds", 2)
+    monkeypatch.setattr(plugin_config, "llm_compress_keep_rounds", 1)
+    monkeypatch.setattr(plugin_config, "llm_history_compress", True)
+    monkeypatch.setattr(llm, "_main_failures", 0)
+    monkeypatch.setattr(llm, "_pick_order", lambda _: ["main", "fallback"])
+    monkeypatch.setattr(llm, "_channel", lambda channel, _: (None, channel))
+    calls = []
+
+    async def call(client, model, messages):
+        calls.append(model)
+        if model == "main":
+            await asyncio.Event().wait()
+        return "备用模型生成的摘要"
+
+    monkeypatch.setattr(llm, "_call_channel", call)
+    history = _msgs(6)
+    assert asyncio.run(llm._shrink_history(history, "")) == "备用模型生成的摘要"
+    assert calls == ["main", "fallback"] and history == _msgs(6)[-2:]
 
 
 def test_shrink_disabled_truncates(monkeypatch):

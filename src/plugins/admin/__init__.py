@@ -31,6 +31,7 @@ PLUGIN_ALIASES: dict[str, str] = {name: key for key, name in PLUGIN_NAMES.items(
 PLUGIN_ALIASES.update({
     "水群": "rank", "排行榜": "rank", "画图": "image_gen", "画画": "image_gen",
     "主动": "proactive", "主动发言": "proactive", "分析": "chat_analyze",
+    "复读": "repeater",
     "jev": "chat_analyze", "一言bot": "quote",
     "热点": "ainews", "ai新闻": "ainews", "日报": "ainews", "tts": "voice",
     "联网": "search", "回顾": "group_digest", "群聊回顾": "group_digest", "catchup": "group_digest",

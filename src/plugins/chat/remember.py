@@ -6,6 +6,8 @@ import logging
 from collections import deque
 from dataclasses import dataclass, field
 
+from openai import APITimeoutError
+
 from src.shared import llm, memory
 from src.shared.config import plugin_config
 from src.shared.utils import has_command_prefix, sanitize_one_line, spawn, wrap_untrusted
@@ -13,7 +15,6 @@ from src.shared.utils import has_command_prefix, sanitize_one_line, spawn, wrap_
 logger = logging.getLogger("chat")
 
 _BATCH_SIZE = 12
-_EXTRACTION_TIMEOUT = 30
 _slots = asyncio.Semaphore(2)
 
 EXTRACT_SYSTEM = (
@@ -113,10 +114,15 @@ async def _extract(key: tuple[int, int | None], batch: _Batch) -> None:
             "facts": [{"id": fact.id, "fact": fact.text} for fact in facts],
             "messages": [{"source": i, "text": message} for i, message in enumerate(messages, 1)],
         }, ensure_ascii=False)
-        raw = await asyncio.wait_for(
-            llm.llm_chat(EXTRACT_SYSTEM, wrap_untrusted(prompt, len(prompt))),
-            timeout=_EXTRACTION_TIMEOUT,
-        )
+        # llm_chat 在 llm_timeout 内分配主备通道时间，外层提前取消会截断切换。
+        try:
+            raw = await llm.llm_chat(EXTRACT_SYSTEM, wrap_untrusted(prompt, len(prompt)))
+        except (asyncio.TimeoutError, TimeoutError, APITimeoutError):
+            logger.warning(
+                "长期记忆抽取请求超时（总时限 %s 秒），跳过本批 %d 条消息",
+                plugin_config.llm_timeout, len(messages),
+            )
+            return
         add, update, delete = _parse_changes(raw, facts, messages)
         if add or update or delete:
             changed = await asyncio.to_thread(

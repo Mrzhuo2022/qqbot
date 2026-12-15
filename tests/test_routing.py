@@ -2,6 +2,7 @@
 
 import asyncio
 import itertools
+from collections import OrderedDict
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -31,6 +32,7 @@ from src.plugins import (
     link_parser,
     media_parser,
     proactive,
+    repeater,
     search,
     translate,
     video_parser,
@@ -38,7 +40,7 @@ from src.plugins import (
 from src.plugins import (
     memory as profile,
 )
-from src.shared import chat_store, group_context, llm, memory, storage
+from src.shared import chat_store, group_context, llm, memory, rate_limit, storage
 from src.shared.config import plugin_config as cfg
 from src.shared.rate_limit import RateLimiter
 
@@ -101,6 +103,7 @@ def bot(tmp_path, monkeypatch):
     monkeypatch.setattr(cfg, "llm_api_key", "dummy")
     monkeypatch.setattr(cfg, "llm_vision_model", "test")
     monkeypatch.setattr(cfg, "proactive_enabled", False)
+    monkeypatch.setattr(repeater, "_streaks", OrderedDict())
     monkeypatch.setattr(cfg, "memory_enabled", False)
     monkeypatch.setattr(cfg, "search_tavily_api_key", "dummy")
     monkeypatch.setattr(get_driver().config, "superusers", {"7"})
@@ -114,6 +117,8 @@ def bot(tmp_path, monkeypatch):
     for plugin in (chat, search, video_parser, link_parser, forward_parser):
         monkeypatch.setattr(plugin, "_limiter", RateLimiter(12, 60))
     monkeypatch.setattr(chat, "_user_limiter", RateLimiter(4, 60))
+    monkeypatch.setattr(chat, "_idle_limiter", RateLimiter(chat._idle_limiter.max_calls, 60))
+    monkeypatch.setattr(chat, "_idle_user_limiter", RateLimiter(chat._idle_user_limiter.max_calls, 60))
     monkeypatch.setattr(group_digest, "_limiter", RateLimiter(4, 60))
     chat_store.init(tmp_path / "chat.db")
     memory.init(tmp_path / "memory.db")
@@ -131,10 +136,101 @@ def test_message_routing_priorities():
         (forward_parser.forward_matcher,),
         (link_parser.link_matcher,),
         (chat.chat_matcher,),
+        (repeater.repeater_matcher,),
         (proactive.proactive_matcher,),
     )
     for earlier, later in itertools.pairwise(stages):
         assert max(m.priority for m in earlier) < min(m.priority for m in later), (earlier, later)
+
+
+def test_repeater_once_per_streak_with_different_users(bot):
+    async def run():
+        for user in (7, 7, 999):
+            await handle_event(bot, event("好耶", user=user))
+        assert not bot.sent
+        await handle_event(bot, event("好耶", user=8))
+        assert bot.sent == ["好耶"]
+        for user in (999, 9, 8, 7):
+            await handle_event(bot, event("好耶", user=user))
+        assert bot.sent == ["好耶"]
+        for text in ("换一句", "好耶"):
+            for user in (7, 8):
+                await handle_event(bot, event(text, user=user))
+        assert bot.sent == ["好耶", "换一句", "好耶"]
+        llm._call_channel.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("interruption", [
+    MessageSegment.image("test") + MessageSegment.text("好耶"),
+    MessageSegment.face(1),
+    MessageSegment.at(123) + MessageSegment.text("好耶"),
+    MessageSegment.reply(10) + MessageSegment.text("好耶"),
+    MessageSegment.json("{}"),
+    "/help",
+])
+def test_repeater_requires_consecutive_plain_text(bot, interruption):
+    async def run():
+        await handle_event(bot, event("好耶", user=7))
+        await handle_event(bot, event(interruption, user=8))
+        await handle_event(bot, event(interruption, user=9))
+        await handle_event(bot, event("好耶", user=8))
+        if interruption == "/help":
+            assert len(bot.sent) == 2 and all("我会的事" in m for m in bot.sent)
+        else:
+            assert not bot.sent
+
+    asyncio.run(run())
+
+
+def test_repeater_group_scope_switch_and_private_chat(bot, monkeypatch):
+    monkeypatch.setattr(cfg, "group_whitelist", [42, 43])
+
+    async def run():
+        for group, user in ((42, 7), (43, 8), (404, 7), (404, 8)):
+            await handle_event(bot, event("接龙", group=group, user=user))
+        assert not bot.sent
+        for user in (7, 8):
+            await handle_event(bot, event("接龙", group=None, user=user))
+        assert bot.sent == ["模型回复", "模型回复"]
+        await handle_event(bot, event("/bot off 复读机"))
+        assert "已在本群关闭" in bot.sent[-1]
+        bot.sent.clear()
+        for user in (8, 7):
+            await handle_event(bot, event("接龙", user=user))
+        assert not bot.sent
+        await handle_event(bot, event("接龙", group=43, user=7))
+        assert bot.sent == ["接龙"]
+        await handle_event(bot, event("/bot on 复读"))
+        assert "已在本群开启" in bot.sent[-1]
+        bot.sent.clear()
+        await handle_event(bot, event("接龙", user=8))
+        assert not bot.sent
+        await handle_event(bot, event("接龙", user=7))
+        assert bot.sent == ["接龙"]
+
+    asyncio.run(run())
+
+
+def test_repeater_concurrent_messages_do_not_double_send(bot):
+    async def run():
+        await asyncio.gather(*(handle_event(bot, event("收到", user=u)) for u in range(7, 15)))
+        assert bot.sent == ["收到"]
+
+    asyncio.run(run())
+
+
+def test_repeater_does_not_echo_cq_text_or_override_chat(bot):
+    async def run():
+        for user in (7, 8):
+            await handle_event(bot, event(MessageSegment.text("[CQ:at,qq=all]"), user=user))
+        assert not bot.sent
+        for user in (7, 8):
+            await handle_event(bot, event("你好", user=user, mention=True))
+        assert len(bot.sent) == 2 and all("模型回复" in m for m in bot.sent)
+
+    asyncio.run(run())
 
 
 def test_group_whitelist_before_all_matchers(bot):
@@ -285,6 +381,62 @@ def test_clear_during_image_download(bot, monkeypatch, clear):
         await handle_event(bot, event("新会话", mention=True))
         assert "模型回复" in bot.sent[-1]
         assert chat_store.load_session("g:42:7")[0]["content"] == "新会话"
+
+    asyncio.run(run())
+
+
+def test_idle_replies_share_cooldown_without_using_chat_quota(bot, monkeypatch):
+    monkeypatch.setattr(cfg, "chat_wake_words", ["小助手"])
+    monkeypatch.setattr(cfg, "llm_vision_model", "")
+    monkeypatch.setattr(chat, "_limiter", RateLimiter(1, 60))
+    monkeypatch.setattr(chat, "_user_limiter", RateLimiter(1, 60))
+    now = 0
+    monkeypatch.setattr(rate_limit, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def run():
+        nonlocal now
+        for _ in range(5):
+            await handle_event(bot, event(MessageSegment.face(1), mention=True))
+        await handle_event(bot, event("小助手"))
+        await handle_event(bot, event(MessageSegment.image("test"), mention=True))
+        assert len(bot.sent) == 1 and bot.sent[0] in chat._IDLE_REPLIES
+        llm._call_channel.assert_not_awaited()
+        await handle_event(bot, event("小助手 你好"))
+        assert len(bot.sent) == 2 and "模型回复" in bot.sent[-1]
+        now = 61
+        await handle_event(bot, event("小助手"))
+        await handle_event(bot, event(" ", mention=True))
+        assert len(bot.sent) == 3 and bot.sent[-1] in chat._IDLE_REPLIES
+        await handle_event(bot, event("正常提问", mention=True))
+        assert len(bot.sent) == 4 and llm._call_channel.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_idle_group_limit_and_private_chat_are_independent(bot, monkeypatch):
+    monkeypatch.setattr(cfg, "group_whitelist", [42, 43])
+
+    async def run():
+        for user in (7, 7, 8, 9, 10):
+            await handle_event(bot, event(" ", user=user, mention=True))
+        assert len(bot.sent) == 3
+        for group in (43, None):
+            for _ in range(2):
+                await handle_event(bot, event(MessageSegment.face(1), group=group, mention=True))
+        assert len(bot.sent) == 5 and all(m in chat._IDLE_REPLIES for m in bot.sent)
+        llm._call_channel.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_idle_limit_does_not_block_vision(bot, monkeypatch):
+    monkeypatch.setattr(chat, "_download_image", AsyncMock(return_value="data:image/png;base64,AA"))
+
+    async def run():
+        await handle_event(bot, event(" ", mention=True))
+        await handle_event(bot, event(MessageSegment.image("test"), mention=True))
+        assert len(bot.sent) == 2 and "模型回复" in bot.sent[-1]
+        llm._call_channel.assert_awaited_once()
 
     asyncio.run(run())
 

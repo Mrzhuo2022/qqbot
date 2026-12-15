@@ -101,6 +101,60 @@ def test_memory_proposals_require_real_evidence_and_known_id():
     assert remember._parse_changes("not json [", facts, messages) == ([], [], [])
 
 
+def test_memory_slow_primary_allows_fallback(monkeypatch, tmp_path):
+    memory.init(tmp_path / "memory.db")
+    monkeypatch.setattr(plugin_config, "llm_timeout", 90)
+    monkeypatch.setattr(plugin_config, "llm_api_key", "dummy")
+    monkeypatch.setattr(remember.llm, "_main_failures", 0)
+    monkeypatch.setattr(remember.llm, "_pick_order", lambda _: ["main", "fallback"])
+    monkeypatch.setattr(remember.llm, "_channel", lambda channel, _: (None, channel))
+    wait_for = asyncio.wait_for
+    calls = []
+
+    async def accelerated_wait_for(coro, timeout):
+        # 等比例缩短等待，保留旧版 30 秒外层超时与主通道 45 秒预算的先后关系。
+        return await wait_for(coro, timeout=timeout / 1000)
+
+    async def call(client, model, messages):
+        calls.append(model)
+        if model == "main":
+            await asyncio.Event().wait()
+        return json.dumps([{"op": "add", "fact": "住在杭州", "source": 1, "evidence": "杭州"}])
+
+    monkeypatch.setattr(asyncio, "wait_for", accelerated_wait_for)
+    monkeypatch.setattr(remember.llm, "_call_channel", call)
+    batch = remember._Batch(memory.forget_epoch(99))
+    batch.pending.append("我住在杭州")
+    asyncio.run(remember._extract((99, 42), batch))
+    assert calls == ["main", "fallback"]
+    assert memory.get_profile(99, group_id=42)["facts"] == ["住在杭州"]
+
+
+def test_memory_timeout_warns_and_keeps_next_batch(monkeypatch, tmp_path, caplog):
+    memory.init(tmp_path / "memory.db")
+    memory.add_facts(99, ["已有档案"], group_id=42)
+    monkeypatch.setattr(plugin_config, "memory_extract_cooldown", 0)
+    batch = remember._Batch(memory.forget_epoch(99))
+    batch.pending.append("不应写入日志的原话")
+    calls = []
+
+    async def call(system, prompt):
+        calls.append(prompt)
+        if len(calls) == 1:
+            batch.pending.append("我喜欢跑步")
+            raise asyncio.TimeoutError("不应写入日志的异常详情")
+        return json.dumps([{"op": "add", "fact": "喜欢跑步", "source": 1, "evidence": "跑步"}])
+
+    monkeypatch.setattr(remember.llm, "llm_chat", call)
+    asyncio.run(remember._drain((99, 42), batch))
+    assert len(calls) == 2 and "跑步" in calls[1]
+    assert set(memory.get_profile(99, group_id=42)["facts"]) == {"已有档案", "喜欢跑步"}
+    warnings = [record for record in caplog.records if record.name == "chat"]
+    assert len(warnings) == 1 and warnings[0].levelname == "WARNING"
+    assert warnings[0].exc_info is None and "超时" in warnings[0].getMessage()
+    assert "不应写入日志" not in caplog.text
+
+
 def test_memory_batches_short_corrections_during_cooldown(monkeypatch, tmp_path):
     memory.init(tmp_path / "memory.db")
     monkeypatch.setattr(plugin_config, "memory_extract_cooldown", 0.02)
